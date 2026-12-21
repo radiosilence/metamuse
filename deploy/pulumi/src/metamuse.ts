@@ -229,12 +229,13 @@ export function createMetamuse(
   } satisfies Deployed & Record<string, unknown>;
 }
 
+const rule = (from: object[], port: number) => ({ from, ports: [{ protocol: "TCP", port }] });
+
 /**
  * Who may connect, and to which port. An empty `from` would admit everybody, so
  * nobody is no rule.
  */
 export function ingress(callers: Labels[], published: boolean) {
-  const rule = (from: object[], port: number) => ({ from, ports: [{ protocol: "TCP", port }] });
   return [
     ...(callers.length > 0
       ? [
