@@ -1,0 +1,266 @@
+//! Lookups from end to end: the real workers, client and store, against one
+//! local server standing in for every source.
+
+use std::collections::HashMap;
+
+use axum::http::{StatusCode, Uri};
+use axum::response::IntoResponse;
+use serde_json::{Value, json};
+use tokio::task::JoinSet;
+
+use super::*;
+use crate::net::Net;
+use crate::sources::registry;
+use crate::worker;
+
+pub const RADIOHEAD: &str = "a74b1b7f-71a5-4011-9441-d0b5e4122711";
+pub const OK_COMPUTER: &str = "b1392450-e666-3926-a536-22c65f834433";
+const LIMITS: Limits = Limits {
+    entities: 1000,
+    refs: 1000,
+};
+const LONG: Duration = Duration::from_secs(10);
+
+/// Answers by host and path, and keeps count of what it was asked.
+#[derive(Clone, Default)]
+pub struct StandIn {
+    routes: Arc<Mutex<HashMap<String, (StatusCode, Value)>>>,
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl StandIn {
+    fn on(&self, path: &str, body: Value) {
+        self.fails(path, StatusCode::OK, body);
+    }
+
+    fn fails(&self, path: &str, status: StatusCode, body: Value) {
+        self.routes.lock().insert(path.into(), (status, body));
+    }
+
+    pub fn asked(&self, host: &str) -> usize {
+        self.asked
+            .lock()
+            .iter()
+            .filter(|p| p.starts_with(host))
+            .count()
+    }
+}
+
+pub struct Test {
+    pub service: Arc<Service>,
+    pub sources: StandIn,
+    _workers: JoinSet<()>,
+    _tasks: JoinSet<()>,
+    _dir: tempfile::TempDir,
+}
+
+impl Test {
+    pub async fn new() -> Self {
+        let sources = StandIn::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let answering = sources.clone();
+        let app = axum::Router::new().fallback(move |uri: Uri| {
+            let path = uri.path().trim_start_matches('/').to_string();
+            let answer = answering.routes.lock().get(&path).cloned();
+            answering.asked.lock().push(path);
+            async move {
+                let (status, body) = answer.unwrap_or((StatusCode::NOT_FOUND, json!({})));
+                (status, axum::Json(body)).into_response()
+            }
+        });
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("test.db")).await.unwrap();
+        let service = Service::new(db, registry(), LIMITS);
+        let workers = worker::start(&service, Net::against(base));
+        Self {
+            service,
+            sources,
+            _workers: workers,
+            _tasks: tasks,
+            _dir: dir,
+        }
+    }
+
+    /// Radiohead and OK Computer, as MusicBrainz and the Cover Art Archive
+    /// have them. No other source knows them.
+    pub async fn stocked() -> Self {
+        let test = Self::new().await;
+        test.sources.on(
+            "musicbrainz.org/ws/2/artist",
+            json!({"count": 1, "artists": [{"id": RADIOHEAD, "name": "Radiohead"}]}),
+        );
+        test.sources.on(
+            &format!("musicbrainz.org/ws/2/artist/{RADIOHEAD}"),
+            json!({"name": "Radiohead", "genres": [
+                {"name": "art rock", "count": 30}, {"name": "alternative rock", "count": 43}
+            ]}),
+        );
+        test.sources.on(
+            &format!("musicbrainz.org/ws/2/release-group/{OK_COMPUTER}"),
+            json!({"title": "OK Computer"}),
+        );
+        test.sources.on(
+            &format!("coverartarchive.org/release-group/{OK_COMPUTER}"),
+            json!({"images": [{"image": "https://x/1.png", "front": true, "approved": true}]}),
+        );
+        test
+    }
+
+    async fn one(&self, ask: Ask, wait: Duration) -> Answer {
+        let mut answers = self
+            .service
+            .lookup(vec![ask], Caller::local(), wait)
+            .await
+            .unwrap();
+        assert_eq!(answers.len(), 1);
+        answers.remove(0)
+    }
+}
+
+fn radiohead() -> Ask {
+    Ask::Entity {
+        kind: Kind::Artist,
+        mbid: RADIOHEAD.into(),
+    }
+}
+
+fn named(name: &str) -> Ask {
+    Ask::Words(Query::Artist { name: name.into() })
+}
+
+#[tokio::test]
+async fn a_first_lookup_answers_at_once_and_says_when_to_come_back() {
+    let test = Test::stocked().await;
+    let answer = test.one(radiohead(), Duration::ZERO).await;
+    assert_eq!(answer.status, LookupStatus::Pending);
+    assert!(answer.retry_after.is_some());
+    assert!(answer.expires_at.is_none());
+}
+
+#[tokio::test]
+async fn an_artist_is_found_by_name_and_then_served_without_asking_anybody() {
+    let test = Test::stocked().await;
+    let answer = test.one(named("radiohead"), LONG).await;
+    assert_eq!(answer.status, LookupStatus::Ready);
+    let known = answer.found.expect("ready");
+    assert_eq!((&*known.mbid, &*known.name), (RADIOHEAD, "Radiohead"));
+    assert_eq!(known.all.genres, ["alternative rock", "art rock"]);
+
+    let asked = test.sources.asked("");
+    for ask in [named("RADIOHEAD"), radiohead()] {
+        let again = test.one(ask, LONG).await;
+        assert_eq!(again.status, LookupStatus::Ready);
+    }
+    assert_eq!(test.sources.asked(""), asked, "the cache was not used");
+}
+
+#[tokio::test]
+async fn a_name_two_artists_share_is_ambiguous_and_lists_them() {
+    let test = Test::new().await;
+    test.sources.on(
+        "musicbrainz.org/ws/2/artist",
+        json!({"count": 2, "artists": [
+            {"id": "1", "name": "Low", "disambiguation": "US slowcore"},
+            {"id": "2", "name": "Low"}
+        ]}),
+    );
+    let answer = test.one(named("Low"), LONG).await;
+    assert_eq!(answer.status, LookupStatus::Ambiguous);
+    assert_eq!(answer.candidates.len(), 2);
+    assert_eq!(
+        answer.candidates[0].disambiguation.as_deref(),
+        Some("US slowcore")
+    );
+}
+
+#[tokio::test]
+async fn an_id_nobody_knows_is_not_found_and_stays_so() {
+    let test = Test::new().await;
+    let answer = test.one(radiohead(), LONG).await;
+    assert_eq!(answer.status, LookupStatus::NotFound);
+    let asked = test.sources.asked("");
+    test.one(radiohead(), LONG).await;
+    assert_eq!(test.sources.asked(""), asked);
+}
+
+#[tokio::test]
+async fn a_source_that_cannot_be_read_does_not_hold_up_the_rest() {
+    let test = Test::stocked().await;
+    test.sources.on(
+        "www.theaudiodb.com/api/v1/json/123/artist-mb.php",
+        json!("gibberish"),
+    );
+    test.sources.fails(
+        "labs.api.listenbrainz.org/similar-artists/json",
+        StatusCode::BAD_REQUEST,
+        json!({}),
+    );
+    let answer = test.one(radiohead(), LONG).await;
+    assert_eq!(answer.status, LookupStatus::Ready);
+    assert!(answer.found.is_some());
+}
+
+#[tokio::test]
+async fn a_busy_source_is_asked_again() {
+    let test = Test::stocked().await;
+    let path = format!("musicbrainz.org/ws/2/artist/{RADIOHEAD}");
+    test.sources
+        .fails(&path, StatusCode::SERVICE_UNAVAILABLE, json!({}));
+    let answer = test.one(radiohead(), Duration::from_millis(600)).await;
+    assert_ne!(answer.status, LookupStatus::Ready);
+    test.sources.on(&path, json!({"name": "Radiohead"}));
+    let answer = test.one(radiohead(), LONG).await;
+    assert_eq!(answer.status, LookupStatus::Ready);
+}
+
+#[tokio::test]
+async fn answers_come_back_in_the_order_asked() {
+    let test = Test::stocked().await;
+    let album = Ask::Entity {
+        kind: Kind::Album,
+        mbid: OK_COMPUTER.into(),
+    };
+    let asks = vec![album, Ask::Nothing, radiohead()];
+    let answers = test
+        .service
+        .lookup(asks, Caller::local(), LONG)
+        .await
+        .unwrap();
+    let names: Vec<Option<&str>> = answers
+        .iter()
+        .map(|a| a.found.as_ref().map(|k| k.name.as_str()))
+        .collect();
+    assert_eq!(names, [Some("OK Computer"), None, Some("Radiohead")]);
+    assert_eq!(answers[1].status, LookupStatus::NotFound);
+}
+
+#[tokio::test]
+async fn a_caller_past_its_allowance_is_put_off_and_others_are_not() {
+    let test = Test::new().await;
+    let new = |n: usize| {
+        Work::NewRef(Query::Artist {
+            name: n.to_string(),
+        })
+    };
+    let mut work: Vec<Work> = (0..ALLOWANCE as usize + 10).map(new).collect();
+    work.push(Work::TouchRef(1));
+    let greedy = Caller::new("203.0.113.1".parse().unwrap());
+    test.service.allow(greedy, &mut work);
+    assert_eq!(work.len(), ALLOWANCE as usize + 1);
+    let mut work = vec![new(1)];
+    let other = Caller::new("203.0.113.2".parse().unwrap());
+    test.service.allow(other, &mut work);
+    assert_eq!(work.len(), 1);
+}
+
+#[test]
+fn one_household_is_one_caller() {
+    let caller = |a: &str| Caller::new(a.parse().unwrap());
+    assert_eq!(caller("2001:db8:1:2::1"), caller("2001:db8:1:2:ffff::9"));
+    assert_ne!(caller("2001:db8:1:2::1"), caller("2001:db8:1:3::1"));
+    assert_eq!(caller("::ffff:203.0.113.1"), caller("203.0.113.1"));
+}

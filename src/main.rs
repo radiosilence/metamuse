@@ -1,0 +1,168 @@
+//! metamuse: music metadata from many sources, answered from one cache.
+
+mod api;
+mod lookup;
+mod mcp;
+mod model;
+mod net;
+mod server;
+mod sources;
+mod store;
+mod worker;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use clap::{Args, Parser, Subcommand};
+use tokio::signal::unix::{Signal, SignalKind, signal};
+use tracing_subscriber::EnvFilter;
+
+/// How long the listener stays open after SIGTERM, while the proxy in front
+/// learns that this instance is going.
+const DRAIN: Duration = Duration::from_secs(5);
+/// How long requests in flight then have to finish.
+const FINISH: Duration = Duration::from_secs(10);
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Serve GraphQL at /graphql and MCP at /mcp
+    Serve {
+        /// Address to listen on
+        #[arg(long, env = "BIND_ADDR", default_value = "127.0.0.1:8080")]
+        bind: SocketAddr,
+        /// Take each caller's address from the last X-Forwarded-For, as a
+        /// proxy in front writes it
+        #[arg(long, env = "BEHIND_PROXY")]
+        behind_proxy: bool,
+        #[command(flatten)]
+        store: Store,
+    },
+    /// Speak MCP over stdin and stdout
+    Stdio {
+        #[command(flatten)]
+        store: Store,
+    },
+    /// Print the GraphQL schema
+    Schema,
+}
+
+#[derive(Args)]
+struct Store {
+    /// SQLite file holding the cache and the queue
+    #[arg(long, env = "DATABASE_PATH", default_value = "metamuse.db")]
+    database: PathBuf,
+    /// Artists and albums to keep before the longest unasked for make way
+    #[arg(long, env = "MAX_ENTITIES", default_value_t = 100_000,
+          value_parser = clap::value_parser!(i64).range(1000..))]
+    max_entities: i64,
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        // stdout carries MCP.
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| "metamuse=info,warn".into()),
+        )
+        .init();
+    if let Err(e) = run(Cli::parse()).await {
+        tracing::error!("{e:#}");
+        std::process::exit(1);
+    }
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    match cli.command {
+        Command::Schema => {
+            let sdl = async_graphql::Schema::new(
+                api::Query,
+                async_graphql::EmptyMutation,
+                async_graphql::EmptySubscription,
+            )
+            .sdl();
+            println!("{sdl}");
+            Ok(())
+        }
+        Command::Stdio { store } => {
+            let (schema, _workers) = open(store).await?;
+            mcp::stdio(schema).await
+        }
+        Command::Serve {
+            bind,
+            behind_proxy,
+            store,
+        } => {
+            // Before the database opens, so that a SIGTERM meanwhile is heard.
+            let term = signal(SignalKind::terminate()).context("installing the SIGTERM handler")?;
+            let (schema, _workers) = open(store).await?;
+            let options = server::Options {
+                behind_proxy,
+                any_host: !bind.ip().is_loopback(),
+            };
+            let app =
+                server::router(schema, options).into_make_service_with_connect_info::<SocketAddr>();
+            let listener = tokio::net::TcpListener::bind(bind)
+                .await
+                .with_context(|| format!("binding {bind}"))?;
+            tracing::info!(%bind, "listening");
+            let (stopping, stopped) = tokio::sync::oneshot::channel();
+            let serving = axum::serve(listener, app).with_graceful_shutdown(async move {
+                stop(term).await;
+                let _ = stopping.send(());
+            });
+            tokio::select! {
+                served = serving => served.context("serving"),
+                () = async {
+                    let _ = stopped.await;
+                    tokio::time::sleep(FINISH).await;
+                } => {
+                    tracing::warn!("requests were still open after {FINISH:?}");
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
+async fn open(store: Store) -> Result<(api::MusicSchema, tokio::task::JoinSet<()>)> {
+    let db = store::Db::open(&store.database)
+        .await
+        .with_context(|| format!("opening {}", store.database.display()))?;
+    let limits = store::Limits {
+        entities: store.max_entities,
+        // Several spellings lead to one thing, and a ref is small.
+        refs: store.max_entities.saturating_mul(3),
+    };
+    let service = lookup::Service::new(db, sources::registry(), limits);
+    let workers = worker::start(&service, net::Net::new().context("building the client")?);
+    Ok((api::schema(service), workers))
+}
+
+/// Returns `DRAIN` after SIGTERM, or at once on Ctrl-C. As PID 1 in a scratch
+/// image nothing installs a default handler, so without this SIGTERM is
+/// ignored and every rollout waits out the grace period.
+async fn stop(mut term: Signal) {
+    tokio::select! {
+        _ = term.recv() => {
+            tracing::info!("SIGTERM, draining for {DRAIN:?}");
+            tokio::time::sleep(DRAIN).await;
+        }
+        _ = tokio::signal::ctrl_c() => {}
+    }
+    tracing::info!("stopping");
+}
+
+/// musl's allocator, which the static Linux builds otherwise use, serialises
+/// threads that allocate at once.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;

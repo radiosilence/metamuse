@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+#MISE description="Clippy with warnings as errors, the workflows, and the changelog"
+set -euo pipefail
+actionlint
+cargo clippy --workspace --all-targets --locked -- -D warnings
+mise run changelog --lint

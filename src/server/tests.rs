@@ -1,0 +1,127 @@
+use axum::body::Body;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use super::*;
+use crate::lookup::tests::{RADIOHEAD, Test};
+
+const OPTIONS: Options = Options {
+    behind_proxy: false,
+    any_host: true,
+};
+
+fn app(test: &Test) -> Router {
+    router(api::schema(test.service.clone()), OPTIONS)
+}
+
+async fn body(response: Response) -> Value {
+    let bytes = axum::body::to_bytes(response.into_body(), MAX_BODY)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+fn cached(etag: Option<&str>) -> Request {
+    // {artists(refs:[{mbid:"…"}],waitMs:10000){status artist{name}}}
+    let uri = format!(
+        "/graphql?query=%7Bartists(refs:%5B%7Bmbid:%22{RADIOHEAD}%22%7D%5D,waitMs:10000)%7Bstatus%20artist%7Bname%7D%7D%7D"
+    );
+    let mut request = Request::builder().uri(uri);
+    if let Some(etag) = etag {
+        request = request.header(header::IF_NONE_MATCH, etag);
+    }
+    request.body(Body::empty()).unwrap()
+}
+
+fn posted(path: &str, body: &Value) -> Request {
+    Request::post(path)
+        .header(header::HOST, "metamuse.test")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_complete_answer_may_be_cached_and_is_not_sent_twice() {
+    let test = Test::stocked().await;
+    let first = app(&test).oneshot(cached(None)).await.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let control = first.headers()[header::CACHE_CONTROL].to_str().unwrap();
+    assert_eq!(control, format!("public, max-age={MAX_AGE}"));
+    let etag = first.headers()[header::ETAG].to_str().unwrap().to_string();
+    assert_eq!(
+        body(first).await["data"]["artists"][0],
+        json!({"status": "READY", "artist": {"name": "Radiohead"}})
+    );
+    let second = app(&test).oneshot(cached(Some(&etag))).await.unwrap();
+    assert_eq!(second.status(), StatusCode::NOT_MODIFIED);
+}
+
+#[tokio::test]
+async fn an_unfinished_answer_is_never_cached() {
+    let test = Test::stocked().await;
+    let uri = format!(
+        "/graphql?query=%7Bartists(refs:%5B%7Bmbid:%22{RADIOHEAD}%22%7D%5D)%7Bstatus%7D%7D"
+    );
+    let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+    let response = app(&test).oneshot(request).await.unwrap();
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+}
+
+#[tokio::test]
+async fn a_query_too_large_is_refused_before_any_of_it_is_looked_up() {
+    let test = Test::new().await;
+    let refs = vec![json!({"name": "x"}); 101];
+    let query = "query($refs:[ArtistRef!]!){artists(refs:$refs){status}}";
+    let request = json!({"query": query, "variables": {"refs": refs}});
+    let response = app(&test).oneshot(posted("/graphql", &request)).await;
+    assert!(body(response.unwrap()).await["errors"].is_array());
+
+    let many: String = (0..20)
+        .map(|i| format!("a{i}:artists(refs:$refs){{status}}"))
+        .collect();
+    let query = format!("query($refs:[ArtistRef!]!){{{many}}}");
+    let request = json!({"query": query, "variables": {"refs": &refs[..100]}});
+    let response = app(&test).oneshot(posted("/graphql", &request)).await;
+    assert!(body(response.unwrap()).await["errors"].is_array());
+    assert_eq!(test.sources.asked(""), 0);
+}
+
+#[tokio::test]
+async fn mcp_offers_two_tools_and_answers_through_them() {
+    let test = Test::stocked().await;
+    let call = |id: u32, method: &str, params: Value| {
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let app = app(&test);
+        async move { body(app.oneshot(posted("/mcp", &request)).await.unwrap()).await }
+    };
+    let tools = call(1, "tools/list", json!({})).await;
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .expect("a list of tools")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(names, ["metamuse", "metamuse_schema"]);
+
+    let query = "query($n:String){artists(refs:[{name:$n}],waitMs:10000){status artist{mbid}}}";
+    let arguments = json!({"query": query, "variables": "{\"n\":\"Radiohead\"}"});
+    let params = json!({"name": "metamuse", "arguments": arguments});
+    let answer = call(2, "tools/call", params).await;
+    let text = answer["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no text in {answer}"));
+    assert!(text.contains(RADIOHEAD), "{text}");
+}
+
+#[test]
+fn only_the_address_the_proxy_wrote_is_believed() {
+    let mut headers = HeaderMap::new();
+    headers.append("x-forwarded-for", HeaderValue::from_static("10.0.0.1"));
+    headers.append(
+        "x-forwarded-for",
+        HeaderValue::from_static("1.2.3.4, 203.0.113.9"),
+    );
+    assert_eq!(forwarded_for(&headers), "203.0.113.9".parse().ok());
+}

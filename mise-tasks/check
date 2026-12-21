@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+#MISE description="What CI checks, short of the audit"
+#MISE depends=["fast", "lint", "test"]

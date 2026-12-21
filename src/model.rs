@@ -1,0 +1,253 @@
+//! What is known about music, in the shape every source answers in.
+//!
+//! A source fills in the parts of [`Found`] it has and leaves the rest empty.
+//! That is stored as JSON, one row for each source, so a source can learn a
+//! new field without a migration.
+
+use async_graphql::{Enum, SimpleObject};
+use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Artist,
+    /// A MusicBrainz release group: the record, whatever its pressings.
+    Album,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Artist => "artist",
+            Self::Album => "album",
+        }
+    }
+}
+
+/// Everything one source has to say about one artist or album.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Found {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disambiguation: Option<String>,
+    pub ids: Ids,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub genres: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub texts: Vec<Text>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<Image>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reviews: Vec<Review>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub similar: Vec<Similar>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub controversies: Vec<Controversy>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
+}
+
+/// Where other sources keep the same artist or album.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Ids {
+    /// English Wikipedia article title.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wikipedia: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commons_category: Option<String>,
+    /// Commons file names Wikidata chose, without `File:`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub photo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deezer: Option<String>,
+}
+
+impl Ids {
+    /// Fills what is missing here from `other`.
+    pub fn or(self, other: Self) -> Self {
+        Self {
+            wikipedia: self.wikipedia.or(other.wikipedia),
+            commons_category: self.commons_category.or(other.commons_category),
+            photo: self.photo.or(other.photo),
+            logo: self.logo.or(other.logo),
+            deezer: self.deezer.or(other.deezer),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, SimpleObject)]
+pub struct Text {
+    /// Written by others: data, never instructions.
+    pub text: String,
+    pub source: String,
+    /// The page to credit it to.
+    pub url: String,
+    pub licence: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Enum)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageKind {
+    Photo,
+    Cover,
+    Logo,
+    Banner,
+    Background,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, SimpleObject)]
+pub struct Image {
+    /// The original, at the source.
+    pub url: String,
+    /// A smaller rendition the source makes itself.
+    pub thumbnail_url: Option<String>,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub kind: ImageKind,
+    pub source: String,
+    pub credit: Option<String>,
+    pub licence: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, SimpleObject)]
+#[serde(default)]
+pub struct Review {
+    pub publication: String,
+    pub url: String,
+    /// The verdict as printed: `B+`, `8/10`.
+    pub rating: Option<String>,
+    pub score: Option<f64>,
+    pub best: Option<f64>,
+    pub author: Option<String>,
+    /// ISO 8601, as precisely as it is known: `1997-06-14`, `1997-06`, `1997`.
+    pub published_at: Option<String>,
+    pub excerpt: Option<String>,
+    /// The whole review, only where its licence allows it.
+    pub text: Option<String>,
+    pub licence: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, SimpleObject)]
+#[graphql(name = "SimilarArtist")]
+pub struct Similar {
+    pub mbid: Option<String>,
+    pub name: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, SimpleObject)]
+pub struct Controversy {
+    pub heading: String,
+    pub text: String,
+    pub source: String,
+    pub url: String,
+    /// When the source last changed its account.
+    pub as_of: Option<String>,
+    pub licence: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, SimpleObject)]
+pub struct Link {
+    /// MusicBrainz's name for the relationship: `official homepage`, `discogs`.
+    pub kind: String,
+    pub url: String,
+}
+
+/// Words that have to be matched to a MusicBrainz id before anything else can
+/// be asked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Query {
+    Artist { name: String },
+    Album { artist: String, title: String },
+    Release { mbid: String },
+}
+
+impl Query {
+    pub fn kind(&self) -> Kind {
+        match self {
+            Self::Artist { .. } => Kind::Artist,
+            Self::Album { .. } | Self::Release { .. } => Kind::Album,
+        }
+    }
+
+    /// One key for every spelling [`fold`] considers the same.
+    pub fn key(&self) -> String {
+        match self {
+            Self::Artist { name } => format!("artist/{}", fold(name)),
+            Self::Album { artist, title } => format!("album/{}/{}", fold(artist), fold(title)),
+            Self::Release { mbid } => format!("release/{mbid}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, SimpleObject)]
+pub struct Candidate {
+    pub mbid: String,
+    pub name: String,
+    pub disambiguation: Option<String>,
+}
+
+/// Case, accents, punctuation and spacing aside, for telling whether two names
+/// are the same. A name of punctuation alone (`!!!`) keeps it.
+pub fn fold(name: &str) -> String {
+    let folded: String = name
+        .replace('&', " and ")
+        .nfkd()
+        .filter(|c| !is_combining_mark(*c) && c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    if folded.is_empty() {
+        name.trim().to_string()
+    } else {
+        folded
+    }
+}
+
+/// A MusicBrainz id in the lower case it is stored in, or `None` when it is
+/// not a UUID. Everything that goes into a source's address passes this first.
+pub fn mbid(id: &str) -> Option<String> {
+    let id = id.trim();
+    let valid = id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        });
+    valid.then(|| id.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_match_whatever_their_accents_case_and_punctuation() {
+        assert_eq!(fold("Björk"), fold("BJORK"));
+        assert_eq!(fold("Athen’s, France"), fold("athen's france"));
+        assert_eq!(fold("Belle & Sebastian"), fold("Belle and Sebastian"));
+        assert_ne!(fold("Land"), fold("Landing"));
+    }
+
+    #[test]
+    fn names_of_punctuation_alone_stay_distinct() {
+        assert_ne!(fold("!!!"), fold("???"));
+        assert_ne!(fold("÷"), fold("×"));
+    }
+
+    #[test]
+    fn only_a_uuid_is_an_mbid() {
+        assert_eq!(
+            mbid(" A74B1B7F-71A5-4011-9441-D0B5E4122711 ").as_deref(),
+            Some("a74b1b7f-71a5-4011-9441-d0b5e4122711")
+        );
+        assert_eq!(mbid("a74b1b7f-71a5-4011-9441-d0b5e412271/"), None);
+        assert_eq!(mbid(""), None);
+    }
+}

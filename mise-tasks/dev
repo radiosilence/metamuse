@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+#MISE description="Run it on http://localhost:8080 with the database in ./metamuse.db"
+set -euo pipefail
+cargo run -- serve
