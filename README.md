@@ -34,7 +34,7 @@ Each release has a container image, `ghcr.io/radiosilence/metamuse`, and static 
 ```ts
 const metamuse = createMetamuse(provider, namespace, {
   node: "my-node",
-  callers: [{ app: "koan" }],
+  callers: [{ "app.kubernetes.io/name": "koan" }],
 });
 // metamuse.url is where those callers reach it.
 ```

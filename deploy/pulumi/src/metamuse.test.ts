@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import { ingress } from "./metamuse.ts";
 
-const koan = { app: "koan" };
+const koan = { "app.kubernetes.io/name": "koan" };
 const ports = [{ protocol: "TCP", port: 8080 }];
 
 it("admits only the callers named until it is published", () => {

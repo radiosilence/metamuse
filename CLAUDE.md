@@ -19,7 +19,7 @@ A pull request runs the checks alone. The static binaries and the image are buil
 
 ## Releasing
 
-`mise run release patch|minor|major` (or the Release workflow) opens a release pull request. Merging it is the release: the image's version tags, then the Pulumi package that pins that image, then the GitHub release. `Cargo.toml`, `deploy/pulumi/package.json` and `APP_VERSION` in `deploy/pulumi/src/versions.ts` share one version, which `mise run versions` checks. A manual run of the CI/CD workflow on main retries a release that failed part way. Both need the `RELEASE_TOKEN` secret.
+`mise run release patch|minor|major` (or the Release workflow) opens a release pull request. Merging it is the release: the image's version tags, then the Pulumi package that pins that image, then the GitHub release. `Cargo.toml`, `deploy/pulumi/package.json` and `APP_VERSION` in `deploy/pulumi/src/versions.ts` share one version, which `mise run versions` checks. A release that failed part way is retried by re-running that run's failed jobs. A manual run on main does it only where the version's image tag is not out yet, since that tag never moves to another commit. Both need the `RELEASE_TOKEN` secret.
 
 Deploying is jaritanet's: it pins the Pulumi package.
 

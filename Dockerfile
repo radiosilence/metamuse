@@ -18,6 +18,10 @@ COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certifica
 
 COPY ${TARGETARCH}/metamuse /metamuse
 
+# An empty directory the image's user can write to, which a new volume mounted
+# there takes its ownership from.
+COPY --from=certs --chown=65532:65532 /home/nonroot /data
+
 EXPOSE 8080
 ENV BIND_ADDR=0.0.0.0:8080
 ENV DATABASE_PATH=/data/metamuse.db

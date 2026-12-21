@@ -37,11 +37,11 @@ env:
 # group of its own and is never cancelled, and nor is a manual run, which is
 # how a failed release is retried. The group is chosen before any job runs, so
 # it cannot ask `changes`: a push may release when its head commit is titled
-# `release: ` (as `mise run release` names its pull request) or changes the
-# crate's manifest, where the version lives.
+# `release: ` (as `mise run release` names its pull request), merges a
+# `release-v` branch, or changes the crate's manifest, where the version lives.
 concurrency:
-  group: "ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || (startsWith(github.event.head_commit.message, 'release: ') || contains(github.event.head_commit.modified, 'Cargo.toml')) && format('release-{0}', github.sha) || 'main' }}"
-  cancel-in-progress: "${{ github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.event.head_commit.message, 'release: ') && !contains(github.event.head_commit.modified, 'Cargo.toml')) }}"
+  group: "ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || (startsWith(github.event.head_commit.message, 'release: ') || contains(github.event.head_commit.message, '/release-v') || contains(github.event.head_commit.modified, 'Cargo.toml')) && format('release-{0}', github.sha) || 'main' }}"
+  cancel-in-progress: "${{ github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.event.head_commit.message, 'release: ') && !contains(github.event.head_commit.message, '/release-v') && !contains(github.event.head_commit.modified, 'Cargo.toml')) }}"
 
 jobs:
   # ── CI ──────────────────────────────────────────────────────────────────
@@ -197,7 +197,7 @@ jobs:
             gh run list --repo "$GITHUB_REPOSITORY" --workflow ci-cd.yml --status "$status" --limit 100 \
               --json databaseId,event,headBranch,headSha,displayTitle \
               --jq ".[] | select(.databaseId < $SELF)
-                | select(.event == \"pull_request\" or (.event == \"push\" and .headBranch == \"main\" and (.displayTitle | startswith(\"release: \") | not)))
+                | select(.event == \"pull_request\" or (.event == \"push\" and .headBranch == \"main\" and (.displayTitle | (startswith(\"release: \") or contains(\"/release-v\")) | not)))
                 | \"\\(.databaseId) \\(.event) \\(.headSha)\"" \
               || echo "::warning::could not list $status runs" >&2
           done | sort -u | while read -r id event sha; do
@@ -559,19 +559,48 @@ jobs:
           fi
           docker buildx imagetools create "${tags[@]}" "$IMAGE:$GITHUB_SHA"
 
-  # The image this commit already pushed, tagged with the release's version,
-  # its major.minor and major, and `latest`. Retagging needs no rebuild, and
-  # repeats safely.
+  # Whatever would stop the GitHub release, asked before anything is public: a
+  # published package's version cannot be used again.
+  preflight:
+    name: Release preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [changes, checks]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.changes.outputs.release == 'true' && needs.checks.result == 'success' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - env:
+          VERSION: ${{ needs.changes.outputs.version }}
+          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: |
+          if [ -z "$RELEASE_TOKEN" ]; then
+            echo "::error::RELEASE_TOKEN is not set; the release cannot be published"
+            exit 1
+          fi
+          if ! grep -qxF "## $VERSION" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no section for $VERSION"
+            exit 1
+          fi
+
+  # The image this commit already pushed, tagged with the release's version.
+  # Its major.minor and major, and `latest`, move only where nothing newer is
+  # released. Retagging needs no rebuild, and repeats safely for the same
+  # commit; a version tag never moves to another, since pods hold the image
+  # they first pulled.
   container-release:
     name: Container image (release tags)
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: [changes, checks, container]
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.changes.outputs.release == 'true' && needs.checks.result == 'success' && needs.container.result == 'success' }}
+    needs: [changes, checks, container, preflight]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.container.result == 'success' }}
+    concurrency:
+      group: container-release
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
     env:
+      GH_TOKEN: ${{ github.token }}
       VERSION: ${{ needs.changes.outputs.version }}
     steps:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -581,9 +610,23 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - run: |
-          docker buildx imagetools create \
-            -t "$IMAGE:v$VERSION" -t "$IMAGE:v${VERSION%.*}" -t "$IMAGE:v${VERSION%%.*}" -t "$IMAGE:latest" \
-            "$IMAGE:$GITHUB_SHA"
+          if docker buildx imagetools inspect "$IMAGE:v$VERSION" --format '{{json .Image}}' > tag.json 2> tag.err; then
+            held=$(jq -r '[.. | objects | .config.Labels?["org.opencontainers.image.revision"]? // empty][0] // empty' tag.json)
+            if [ "$held" != "$GITHUB_SHA" ]; then
+              echo "::error::v$VERSION is already the image of ${held:-an unknown commit}; re-run that commit's failed jobs, or release a new version"
+              exit 1
+            fi
+          elif ! grep -qF "$IMAGE:v$VERSION: not found" tag.err; then
+            cat tag.err >&2
+            exit 1
+          fi
+          released=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
+          newest=$(printf '%s\n' "v$VERSION" "$released" | sort -V | tail -1)
+          tags=(-t "$IMAGE:v$VERSION")
+          if [ "$newest" = "v$VERSION" ]; then
+            tags+=(-t "$IMAGE:v${VERSION%.*}" -t "$IMAGE:v${VERSION%%.*}" -t "$IMAGE:latest")
+          fi
+          docker buildx imagetools create "${tags[@]}" "$IMAGE:$GITHUB_SHA"
 
   # After the image's version tag, which the package pins: a published package
   # promises an image that exists, and a package version cannot be reused.
@@ -656,14 +699,6 @@ jobs:
           pattern: metamuse-linux-*
       # Release writes go through RELEASE_TOKEN: a release made with the
       # workflow token starts no workflows of its own.
-      - name: Check the release token
-        env:
-          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
-        run: |
-          if [ -z "$RELEASE_TOKEN" ]; then
-            echo "::error::RELEASE_TOKEN is not set; the release cannot be published"
-            exit 1
-          fi
       - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
           token: ${{ secrets.RELEASE_TOKEN }}
