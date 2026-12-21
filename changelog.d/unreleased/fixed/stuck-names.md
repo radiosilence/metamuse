@@ -1,0 +1,1 @@
+- **A name refused by a busy source is retried within seconds.** MusicBrainz refuses requests at random when it is busy, and each refusal doubled the wait of the name it fell on, up to several minutes. The wait is now at most eight seconds, and a source that is down still pauses its whole queue.

@@ -31,9 +31,13 @@ pub const BACKGROUND: i64 = 1;
 
 const SECOND: i64 = 1000;
 const DAY: i64 = 24 * 60 * 60 * SECOND;
-/// Tries before a source is given up on for a while. MusicBrainz refuses
-/// around half of what it is asked when busy, so a few would not be enough.
-const MAX_ATTEMPTS: i64 = 10;
+/// Tries before a source is given up on for a while. MusicBrainz can refuse two
+/// thirds of what it is asked when busy, so ten would lose one job in sixty.
+const MAX_ATTEMPTS: i64 = 20;
+/// The longest a job is put off between tries. A host that is down is paused by
+/// `net` for every job, so this only lets others go first: a busy host refuses
+/// at random, which says nothing about the job.
+const MAX_RETRY_PAUSE: i64 = 8 * SECOND;
 /// How long a source that could not be reached is left out before it is tried
 /// again.
 const FAILED_FOR: i64 = DAY / 4;
@@ -653,8 +657,7 @@ pub fn failed(
         .optional()?
         .unwrap_or(MAX_ATTEMPTS);
     if worth_retrying && attempts < MAX_ATTEMPTS {
-        // The host itself is paused by `net`; this lets other jobs go first.
-        let pause = (SECOND << attempts).min(600 * SECOND);
+        let pause = (SECOND << attempts).min(MAX_RETRY_PAUSE);
         tx.prepare_cached("UPDATE jobs SET not_before = ?3 WHERE source = ?1 AND target = ?2")?
             .execute(params![source, target, now + pause])?;
         return Ok(false);
@@ -861,6 +864,18 @@ mod tests {
         let entity = test.radiohead();
         assert_eq!(entity.facts[0].outcome, Outcome::Failed);
         assert!(!entity.jobs.iter().any(|(s, _)| s == "musicbrainz"));
+    }
+
+    #[test]
+    fn a_job_refused_many_times_is_still_retried_soon() {
+        let mut test = Test::new();
+        test.ask(Kind::Artist, RADIOHEAD, INTERACTIVE, LIMITS, 0);
+        for _ in 1..MAX_ATTEMPTS {
+            assert!(!test.fail("musicbrainz", true, 0));
+            let due = next_retry(&test.conn, "musicbrainz", 0).unwrap().unwrap();
+            assert!(due <= MAX_RETRY_PAUSE, "put off for {due} ms");
+        }
+        assert!(test.fail("musicbrainz", true, 0));
     }
 
     #[test]
