@@ -206,11 +206,11 @@ pub async fn resolve(net: &Net, query: &Query) -> Result<Resolution, FetchError>
             .await
         }
         Query::Album { artist, title } => {
-            let lucene = format!(
-                "releasegroup:{} AND artist:{}",
-                phrase(title),
-                phrase(artist)
-            );
+            // `artist` is the credit as printed on the record, which can be
+            // spelt unlike the name of the artist it credits.
+            let (title_phrase, by) = (phrase(title), phrase(artist));
+            let lucene =
+                format!("releasegroup:{title_phrase} AND (artist:{by} OR artistname:{by})");
             search(net, "/ws/2/release-group", &lucene, |hits, all| {
                 choose_album(artist, title, hits, all)
             })

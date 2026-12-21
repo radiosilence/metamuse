@@ -1,0 +1,1 @@
+- **An album is found when its printed credit spells the artist differently.** Fela Kuti's *Zombie* is credited to "Fẹla and Afrika 70" and came back as not found.
