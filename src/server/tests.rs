@@ -52,7 +52,7 @@ async fn a_complete_answer_may_be_cached_and_is_not_sent_twice() {
     let first = app(&test).oneshot(cached(None)).await.unwrap();
     assert_eq!(first.status(), StatusCode::OK);
     let control = first.headers()[header::CACHE_CONTROL].to_str().unwrap();
-    assert_eq!(control, format!("public, max-age={MAX_AGE}"));
+    assert_eq!(control, format!("private, max-age={MAX_AGE}"));
     let etag = first.headers()[header::ETAG].to_str().unwrap().to_string();
     assert_eq!(
         body(first).await["data"]["artists"][0],
