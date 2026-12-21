@@ -3,9 +3,10 @@
 
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 use super::{Answers, Source, Subject, filled};
-use crate::model::{Candidate, Found, Ids, Kind, Link, Query, fold};
+use crate::model::{Candidate, Found, Ids, Kind, Link, Query, fold, mbid};
 use crate::net::{FetchError, Net};
 
 pub const HOST: &str = "musicbrainz.org";
@@ -13,6 +14,9 @@ pub const HOST: &str = "musicbrainz.org";
 /// highest: sixteen artists are called Low, and all but one rank below others
 /// that only contain the word.
 const SEARCHED: &str = "100";
+/// Pages of results read before settling for not knowing. Each is another
+/// request MusicBrainz may refuse.
+const MAX_PAGES: usize = 3;
 const MAX_CANDIDATES: usize = 10;
 const MAX_GENRES: usize = 12;
 const MAX_LINKS: usize = 80;
@@ -21,6 +25,8 @@ pub struct MusicBrainz;
 
 #[derive(Deserialize)]
 struct Entity {
+    /// Not the one asked for, where that has been merged into another.
+    id: Option<String>,
     #[serde(alias = "title")]
     name: String,
     disambiguation: Option<String>,
@@ -70,7 +76,13 @@ impl Source for MusicBrainz {
                 let path = format!("/ws/2/{entity}/{}", subject.mbid);
                 let query = [("inc", "url-rels genres"), ("fmt", "json")];
                 let answer: Option<Entity> = net.get(HOST, &path, &query).await?;
-                answers.push(answer.map(found));
+                answers.push(answer.map(|entity| {
+                    let id = entity.id.as_deref().and_then(mbid);
+                    Found {
+                        merged_into: id.filter(|id| *id != subject.mbid),
+                        ..found(entity)
+                    }
+                }));
             }
             Ok(answers)
         })
@@ -122,9 +134,11 @@ pub enum Resolution {
 }
 
 #[derive(Deserialize)]
-struct ArtistSearch {
+struct Page<T> {
+    /// Of every hit, on this page or not.
     count: usize,
-    artists: Vec<ArtistHit>,
+    #[serde(alias = "artists", alias = "release-groups")]
+    hits: Vec<T>,
 }
 
 #[derive(Deserialize)]
@@ -139,13 +153,6 @@ struct ArtistHit {
 #[derive(Deserialize)]
 struct Alias {
     name: String,
-}
-
-#[derive(Deserialize)]
-struct AlbumSearch {
-    count: usize,
-    #[serde(rename = "release-groups")]
-    albums: Vec<AlbumHit>,
 }
 
 #[derive(Deserialize)]
@@ -193,12 +200,10 @@ pub async fn resolve(net: &Net, query: &Query) -> Result<Resolution, FetchError>
         Query::Artist { name } => {
             let phrase = phrase(name);
             let lucene = format!("artist:{phrase} OR alias:{phrase}");
-            let query = [("query", &*lucene), ("limit", SEARCHED), ("fmt", "json")];
-            let hits: Option<ArtistSearch> = net.get(HOST, "/ws/2/artist", &query).await?;
-            Ok(hits.map_or(Resolution::Missing, |h| {
-                let all = h.count <= h.artists.len();
-                choose_artist(name, h.artists, all)
-            }))
+            search(net, "/ws/2/artist", &lucene, |hits, all| {
+                choose_artist(name, hits, all)
+            })
+            .await
         }
         Query::Album { artist, title } => {
             let lucene = format!(
@@ -206,12 +211,10 @@ pub async fn resolve(net: &Net, query: &Query) -> Result<Resolution, FetchError>
                 phrase(title),
                 phrase(artist)
             );
-            let query = [("query", &*lucene), ("limit", SEARCHED), ("fmt", "json")];
-            let hits: Option<AlbumSearch> = net.get(HOST, "/ws/2/release-group", &query).await?;
-            Ok(hits.map_or(Resolution::Missing, |h| {
-                let all = h.count <= h.albums.len();
-                choose_album(artist, title, h.albums, all)
-            }))
+            search(net, "/ws/2/release-group", &lucene, |hits, all| {
+                choose_album(artist, title, hits, all)
+            })
+            .await
         }
         Query::Release { mbid } => {
             let path = format!("/ws/2/release/{mbid}");
@@ -228,6 +231,40 @@ pub async fn resolve(net: &Net, query: &Query) -> Result<Resolution, FetchError>
     }
 }
 
+/// Reads results until `choose`, given them and whether they are all there
+/// are, can say who is meant or that there are several.
+async fn search<T: DeserializeOwned>(
+    net: &Net,
+    path: &str,
+    lucene: &str,
+    choose: impl Fn(&[T], bool) -> Resolution,
+) -> Result<Resolution, FetchError> {
+    let mut hits: Vec<T> = Vec::new();
+    let mut pages = 0;
+    loop {
+        let offset = hits.len().to_string();
+        let query = [
+            ("query", lucene),
+            ("limit", SEARCHED),
+            ("offset", &offset),
+            ("fmt", "json"),
+        ];
+        let page: Option<Page<T>> = net.get(HOST, path, &query).await?;
+        let Some(page) = page else {
+            return Ok(Resolution::Missing);
+        };
+        pages += 1;
+        let ended = page.hits.is_empty();
+        hits.extend(page.hits);
+        let all = ended || page.count <= hits.len();
+        let chosen = choose(&hits, all);
+        let several = matches!(&chosen, Resolution::Ambiguous(found) if found.len() > 1);
+        if all || several || pages == MAX_PAGES {
+            return Ok(chosen);
+        }
+    }
+}
+
 /// A phrase in MusicBrainz's search syntax, where nothing a caller sends can
 /// end the quotation.
 fn phrase(text: &str) -> String {
@@ -235,10 +272,9 @@ fn phrase(text: &str) -> String {
 }
 
 /// `all` says whether `hits` is everything the search found.
-fn choose_artist(name: &str, hits: Vec<ArtistHit>, all: bool) -> Resolution {
+fn choose_artist(name: &str, hits: &[ArtistHit], all: bool) -> Resolution {
     let asked = fold(name);
-    let (named, others): (Vec<_>, Vec<_>) =
-        hits.into_iter().partition(|hit| fold(&hit.name) == asked);
+    let (named, others): (Vec<_>, Vec<_>) = hits.iter().partition(|hit| fold(&hit.name) == asked);
     // An alias decides only where nobody goes by the name itself.
     let matches = if named.is_empty() {
         others
@@ -251,18 +287,18 @@ fn choose_artist(name: &str, hits: Vec<ArtistHit>, all: bool) -> Resolution {
     let matches = matches
         .into_iter()
         .map(|hit| Candidate {
-            mbid: hit.id,
-            name: hit.name,
-            disambiguation: filled(hit.disambiguation),
+            mbid: hit.id.clone(),
+            name: hit.name.clone(),
+            disambiguation: filled(hit.disambiguation.clone()),
         })
         .collect();
     one(matches, all)
 }
 
-fn choose_album(artist: &str, title: &str, hits: Vec<AlbumHit>, all: bool) -> Resolution {
+fn choose_album(artist: &str, title: &str, hits: &[AlbumHit], all: bool) -> Resolution {
     let (artist, title) = (fold(artist), fold(title));
-    let matches: Vec<AlbumHit> = hits
-        .into_iter()
+    let matches: Vec<&AlbumHit> = hits
+        .iter()
         .filter(|hit| fold(&hit.title) == title && credited(&hit.credit, &artist))
         .collect();
     // A record often shares its title with its own single, or with a live or
@@ -270,6 +306,7 @@ fn choose_album(artist: &str, title: &str, hits: Vec<AlbumHit>, all: bool) -> Re
     let plain = |kind: &str| -> Vec<&AlbumHit> {
         matches
             .iter()
+            .copied()
             .filter(|hit| {
                 hit.primary.as_deref() == Some(kind)
                     && hit.secondary.as_ref().is_none_or(Vec::is_empty)
@@ -280,7 +317,7 @@ fn choose_album(artist: &str, title: &str, hits: Vec<AlbumHit>, all: bool) -> Re
         .into_iter()
         .map(plain)
         .find(|hits| !hits.is_empty())
-        .unwrap_or_else(|| matches.iter().collect());
+        .unwrap_or_else(|| matches.clone());
     let matches = preferred
         .into_iter()
         .map(|hit| Candidate {
@@ -304,11 +341,12 @@ fn credited(credit: &[Credit], artist: &str) -> bool {
         })
 }
 
-/// The only match, if it is known to be the only one: among hits that were cut
-/// short, another of the same name may be missing.
+/// The only match, if it is known to be the only one. Among hits that were cut
+/// short, `all` being false, another of the same name may be missing, or the
+/// only one.
 fn one(mut matches: Vec<Candidate>, all: bool) -> Resolution {
     match matches.len() {
-        0 => Resolution::Missing,
+        0 if all => Resolution::Missing,
         1 if all => {
             let only = matches.remove(0);
             Resolution::Found {
@@ -365,17 +403,17 @@ mod tests {
             artist("2", "Radiohead Tribute", ""),
         ];
         assert_eq!(
-            id(choose_artist("radiohead", hits, true)).as_deref(),
+            id(choose_artist("radiohead", &hits, true)).as_deref(),
             Some("1")
         );
         let hits = vec![artist("2", "Radiohead Tribute", "")];
-        assert_eq!(choose_artist("Radiohead", hits, true), Resolution::Missing);
+        assert_eq!(choose_artist("Radiohead", &hits, true), Resolution::Missing);
     }
 
     #[test]
     fn two_artists_of_one_name_are_ambiguous() {
         let hits = vec![artist("1", "Low", ""), artist("2", "LOW", "")];
-        let Resolution::Ambiguous(candidates) = choose_artist("Low", hits, true) else {
+        let Resolution::Ambiguous(candidates) = choose_artist("Low", &hits, true) else {
             panic!("a guess was made between two artists");
         };
         assert_eq!(candidates.len(), 2);
@@ -384,22 +422,29 @@ mod tests {
     #[test]
     fn one_match_among_hits_cut_short_is_not_taken_for_the_only_one() {
         let hits = vec![artist("1", "Low", ""), artist("2", "Low Roar", "")];
-        let Resolution::Ambiguous(candidates) = choose_artist("Low", hits, false) else {
+        let Resolution::Ambiguous(candidates) = choose_artist("Low", &hits, false) else {
             panic!("other artists called Low were never seen");
         };
         assert_eq!(candidates.len(), 1);
     }
 
     #[test]
+    fn no_match_among_hits_cut_short_is_not_an_absence() {
+        let hits = [artist("2", "Low Roar", "")];
+        let chosen = choose_artist("Low", &hits, false);
+        assert_eq!(chosen, Resolution::Ambiguous(Vec::new()));
+    }
+
+    #[test]
     fn an_alias_decides_only_where_no_name_matches() {
         let hits = vec![artist("1", "Prince", ""), artist("2", "Somebody", "Prince")];
         assert_eq!(
-            id(choose_artist("Prince", hits, true)).as_deref(),
+            id(choose_artist("Prince", &hits, true)).as_deref(),
             Some("1")
         );
         let hits = vec![artist("2", "Sigur Rós", "Victory Rose")];
         assert_eq!(
-            id(choose_artist("Victory Rose", hits, true)).as_deref(),
+            id(choose_artist("Victory Rose", &hits, true)).as_deref(),
             Some("2")
         );
     }
@@ -412,7 +457,7 @@ mod tests {
             album("3", "Blue", "Joni Mitchell", "Album", &["Live"]),
             album("4", "Blue", "Somebody Else", "Album", &[]),
         ];
-        let chosen = choose_album("Joni Mitchell", "Blue", hits, true);
+        let chosen = choose_album("Joni Mitchell", "Blue", &hits, true);
         assert_eq!(id(chosen).as_deref(), Some("2"));
     }
 

@@ -16,6 +16,7 @@ use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
 use tower::ServiceBuilder;
+use tower::limit::GlobalConcurrencyLimitLayer;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::compression::CompressionLayer;
 use tower_http::limit::RequestBodyLimitLayer;
@@ -39,7 +40,8 @@ pub struct Options {
     /// Believe the last `X-Forwarded-For`, which a proxy in front wrote.
     pub behind_proxy: bool,
     /// Accept any `Host` for MCP. Off when listening on loopback, where a web
-    /// page could otherwise reach it by rebinding its own name.
+    /// page could otherwise reach it by rebinding its own name, unless a proxy
+    /// is what connects.
     pub any_host: bool,
 }
 
@@ -77,7 +79,8 @@ pub fn router(schema: MusicSchema, options: Options) -> Router {
                     )
                 }))
                 .load_shed()
-                .concurrency_limit(IN_FLIGHT)
+                // One count for every route, which are layered separately.
+                .layer(GlobalConcurrencyLimitLayer::new(IN_FLIGHT))
                 .layer(TimeoutLayer::with_status_code(
                     StatusCode::REQUEST_TIMEOUT,
                     TIMEOUT,

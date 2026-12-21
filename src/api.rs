@@ -21,8 +21,9 @@ const MAX_REFS: usize = 100;
 /// The longest a query may wait for the sources, well inside the server's own
 /// request timeout.
 const MAX_WAIT: Duration = Duration::from_secs(10);
-/// Longer than any name; past it a search is not for music.
-const MAX_NAME: usize = 300;
+/// In characters. The longest album titles come to about 450, and a longer
+/// search would not fit in an address.
+const MAX_NAME: usize = 500;
 /// Introspection by the usual tools nests 13 deep; a lookup nests 5.
 const MAX_DEPTH: usize = 15;
 /// Each ref costs one, and each field one, so this is several full queries.
@@ -190,14 +191,15 @@ impl Query {
     ) -> Result<Vec<ArtistLookup>> {
         let asks = refs.into_iter().map(|r| {
             if let Some(mbid) = valid(r.mbid) {
-                return Ask::Entity {
+                return Ok(Ask::Entity {
                     kind: Kind::Artist,
                     mbid,
-                };
+                });
             }
-            name(r.name).map_or(Ask::Nothing, |name| Ask::Words(Words::Artist { name }))
+            let name = name(r.name)?;
+            Ok(name.map_or(Ask::Nothing, |name| Ask::Words(Words::Artist { name })))
         });
-        let answers = lookup(ctx, asks.collect(), wait_ms).await?;
+        let answers = lookup(ctx, asks.collect::<Result<_>>()?, wait_ms).await?;
         Ok(answers
             .into_iter()
             .map(|a| ArtistLookup {
@@ -220,20 +222,20 @@ impl Query {
     ) -> Result<Vec<AlbumLookup>> {
         let asks = refs.into_iter().map(|r| {
             if let Some(mbid) = valid(r.release_group_mbid) {
-                return Ask::Entity {
+                return Ok(Ask::Entity {
                     kind: Kind::Album,
                     mbid,
-                };
+                });
             }
             if let Some(mbid) = valid(r.release_mbid) {
-                return Ask::Words(Words::Release { mbid });
+                return Ok(Ask::Words(Words::Release { mbid }));
             }
-            match (name(r.artist), name(r.title)) {
+            Ok(match (name(r.artist)?, name(r.title)?) {
                 (Some(artist), Some(title)) => Ask::Words(Words::Album { artist, title }),
                 _ => Ask::Nothing,
-            }
+            })
         });
-        let answers = lookup(ctx, asks.collect(), wait_ms).await?;
+        let answers = lookup(ctx, asks.collect::<Result<_>>()?, wait_ms).await?;
         Ok(answers
             .into_iter()
             .map(|a| AlbumLookup {
@@ -250,9 +252,12 @@ fn valid(id: Option<ID>) -> Option<String> {
     mbid(&id?)
 }
 
-fn name(name: Option<String>) -> Option<String> {
-    name.map(|n| n.trim().to_string())
-        .filter(|n| !n.is_empty() && n.len() <= MAX_NAME)
+fn name(name: Option<String>) -> Result<Option<String>> {
+    let name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    if name.as_ref().is_some_and(|n| n.chars().count() > MAX_NAME) {
+        return Err(format!("a name may have at most {MAX_NAME} characters").into());
+    }
+    Ok(name)
 }
 
 fn millis(duration: Duration) -> i32 {

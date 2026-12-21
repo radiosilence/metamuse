@@ -35,6 +35,10 @@ pub struct Found {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disambiguation: Option<String>,
     pub ids: Ids,
+    /// The id MusicBrainz now keeps this under, where it has merged the one
+    /// asked about into another.
+    #[serde(skip)]
+    pub merged_into: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub genres: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -178,11 +182,18 @@ impl Query {
         }
     }
 
-    /// One key for every spelling [`fold`] considers the same.
+    /// One key for spellings that differ only in case and spacing. A search
+    /// can answer any others differently (`okcomputer` finds nothing), so each
+    /// is searched for itself.
     pub fn key(&self) -> String {
+        let even = |words: &str| {
+            let words: Vec<&str> = words.split_whitespace().collect();
+            words.join(" ").nfc().collect::<String>().to_lowercase()
+        };
         match self {
-            Self::Artist { name } => format!("artist/{}", fold(name)),
-            Self::Album { artist, title } => format!("album/{}/{}", fold(artist), fold(title)),
+            Self::Artist { name } => format!("artist/{}", even(name)),
+            // No name holds a line break once its spacing is evened out.
+            Self::Album { artist, title } => format!("album/{}\n{}", even(artist), even(title)),
             Self::Release { mbid } => format!("release/{mbid}"),
         }
     }
@@ -197,12 +208,23 @@ pub struct Candidate {
 
 /// Case, accents, punctuation and spacing aside, for telling whether two names
 /// are the same. A name of punctuation alone (`!!!`) keeps it.
+///
+/// Only Latin, Greek and Cyrillic letters lose their marks: elsewhere a mark
+/// makes another letter, as in パ, バ and ハ.
 pub fn fold(name: &str) -> String {
+    let mut accented = false;
     let folded: String = name
         .replace('&', " and ")
         .nfkd()
-        .filter(|c| !is_combining_mark(*c) && c.is_alphanumeric())
+        .filter(|c| {
+            if is_combining_mark(*c) {
+                return !accented;
+            }
+            accented = matches!(c, '\0'..='\u{52f}' | '\u{1e00}'..='\u{1fff}');
+            c.is_alphanumeric()
+        })
         .flat_map(char::to_lowercase)
+        .nfc()
         .collect();
     if folded.is_empty() {
         name.trim().to_string()
@@ -233,6 +255,31 @@ mod tests {
         assert_eq!(fold("Athen’s, France"), fold("athen's france"));
         assert_eq!(fold("Belle & Sebastian"), fold("Belle and Sebastian"));
         assert_ne!(fold("Land"), fold("Landing"));
+    }
+
+    #[test]
+    fn a_mark_that_makes_another_letter_is_kept() {
+        assert_ne!(fold("パパ"), fold("ババ"));
+        assert_ne!(fold("パパ"), fold("ハハ"));
+        assert_ne!(fold("कि"), fold("की"));
+        assert_eq!(fold("パパ"), fold("\u{ff8a}\u{ff9f}\u{ff8a}\u{ff9f}"));
+    }
+
+    #[test]
+    fn a_key_joins_only_spellings_a_search_treats_alike() {
+        let key = |artist: &str, title: &str| {
+            let (artist, title) = (artist.into(), title.into());
+            Query::Album { artist, title }.key()
+        };
+        assert_eq!(
+            key("radiohead", " OK  computer"),
+            key("Radiohead", "OK Computer")
+        );
+        assert_ne!(
+            key("Radiohead", "okcomputer"),
+            key("Radiohead", "OK Computer")
+        );
+        assert_ne!(key("a/b", "c"), key("a", "b/c"));
     }
 
     #[test]

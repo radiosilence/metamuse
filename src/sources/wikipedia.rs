@@ -72,17 +72,18 @@ fn article(extract: &str, source: &str, url: Option<&str>, revised: Option<&str>
         return None;
     }
     let mut controversies = Vec::new();
+    let mut included = 0;
     for (i, section) in sections.iter().enumerate() {
-        if !section.heading.to_lowercase().contains("controvers") {
+        if i < included || !section.heading.to_lowercase().contains("controvers") {
             continue;
         }
         // The section's own text, then that of the sections inside it.
         let inside = sections[i + 1..]
             .iter()
-            .take_while(|s| s.level > section.level)
-            .map(|s| s.text.as_str());
+            .take_while(|s| s.level > section.level);
+        included = i + 1 + inside.clone().count();
         let text = std::iter::once(section.text.as_str())
-            .chain(inside)
+            .chain(inside.map(|s| s.text.as_str()))
             .filter(|t| !t.is_empty())
             .collect::<Vec<_>>()
             .join("\n");
@@ -146,7 +147,7 @@ fn sections(extract: &str) -> Vec<Section<'_>> {
 mod tests {
     use super::*;
 
-    const ARTICLE: &str = "An English band.\n\n\nThey formed in 1985.\n\n== History ==\nLong.\n\n== Controversies ==\n\n=== The shirt ===\nIt was worn.\n=== The tour ===\nIt went ahead.\n== Members ==\nFive.";
+    const ARTICLE: &str = "An English band.\n\n\nThey formed in 1985.\n\n== History ==\nLong.\n\n== Controversies ==\n\n=== The shirt ===\nIt was worn.\n=== The tour controversy ===\nIt went ahead.\n== Members ==\nFive.";
 
     #[test]
     fn the_opening_is_the_text_before_the_first_heading() {

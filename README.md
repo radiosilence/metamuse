@@ -49,7 +49,7 @@ A lookup returns what is known at once. `status` says how complete that is:
 | `READY` | Every source has answered, or could not be reached and will be tried again within hours |
 | `PARTIAL` | Some have. Ask again after `retryAfterMs` for the rest |
 | `PENDING` | Nothing yet. Ask again after `retryAfterMs` |
-| `AMBIGUOUS` | The name belongs, or may belong, to more than one; `candidates` lists up to ten, to be asked for by id |
+| `AMBIGUOUS` | The name belongs, or may belong, to more than one; `candidates` lists up to ten, to be asked for by id, or none where there were too many to look through |
 | `NOT_FOUND` | No source knows it |
 
 `waitMs`, up to 10,000, holds the answer until it is complete or the time is up. Old data is served while its replacement is fetched. A request for up to 8 things goes ahead of larger ones, which are taken for a library being synced.
@@ -93,7 +93,7 @@ Adding a source is a file implementing `Source`, a line in `registry()` in `src/
 
 ## Security
 
-Anybody who can reach it can use it, so everything a caller drives is bounded: 100 refs, depth and complexity for each query, 5,000 new lookups an hour for each caller, 128 requests in flight, and the number of artists and albums kept. The hosts it asks are those listed in `src/net.rs`; nothing a caller sends chooses one.
+Anybody who can reach it can use it, so everything a caller drives is bounded: 100 refs, depth and complexity for each query, 5,000 new lookups an hour for each caller, 128 requests in flight, and the number of artists and albums kept. The hosts it asks are those listed in `src/net.rs`, and archive.org where the Cover Art Archive redirects to it; nothing a caller sends chooses one.
 
 ## Licence
 

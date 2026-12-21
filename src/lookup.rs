@@ -33,6 +33,7 @@ const TOUCH_EVERY: i64 = 24 * 60 * 60 * 1000;
 /// large library fits in one or two, and MusicBrainz answers 3,600 an hour.
 const ALLOWANCE: f64 = 5000.0;
 const HOUR: f64 = 3600.0;
+/// Allowances kept. Past it, whoever has used least of theirs is forgotten.
 const MAX_CALLERS: usize = 10_000;
 
 pub fn now() -> i64 {
@@ -59,7 +60,8 @@ pub enum LookupStatus {
     Partial,
     /// Nothing is known yet. Ask again after `retryAfterMs`.
     Pending,
-    /// The name belongs to more than one; `candidates` lists them.
+    /// The name belongs, or may belong, to more than one. `candidates` lists
+    /// those found, and is empty where there were too many to look through.
     Ambiguous,
     NotFound,
 }
@@ -89,10 +91,10 @@ pub struct Caller(IpAddr);
 impl Caller {
     pub fn new(address: IpAddr) -> Self {
         Self(match address.to_canonical() {
-            // One household has a whole /64.
+            // One household is often given a whole /56.
             IpAddr::V6(v6) => {
                 let [a, b, c, d, ..] = v6.segments();
-                IpAddr::V6(Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
+                IpAddr::V6(Ipv6Addr::new(a, b, c, d & 0xff00, 0, 0, 0, 0))
             }
             v4 => v4,
         })
@@ -185,7 +187,7 @@ impl Service {
                 self.changed();
             }
 
-            let unfinished = held.iter().any(|h| self.unfinished(h));
+            let unfinished = held.iter().any(|h| self.unfinished(h, at));
             if !unfinished || Instant::now() + SETTLE >= deadline {
                 let depths = if unfinished {
                     self.db.run(move |c| store::depths(c, priority)).await?
@@ -222,10 +224,9 @@ impl Service {
             (Ask::Words(query), Held::Ref(None, _)) => return vec![Work::NewRef(query.clone())],
             (Ask::Entity { kind, .. }, Held::Entity(Some(entity))) => (*kind, Some(entity)),
             (Ask::Words(query), Held::Ref(Some(r), entity)) => {
-                let urgency = if r.outcome.is_none() {
-                    priority
-                } else {
-                    BACKGROUND
+                let urgency = match r.outcome {
+                    None | Some(Outcome::Failed) => priority,
+                    Some(_) => BACKGROUND,
                 };
                 if r.expires_at <= at && r.job.is_none_or(|queued| queued > urgency) {
                     work.push(Work::Fetch {
@@ -251,9 +252,10 @@ impl Service {
             let fact = entity.facts.iter().find(|f| f.source == source.name());
             let urgency = match fact {
                 None => priority,
+                Some(fact) if fact.expires_at > at => continue,
+                Some(fact) if fact.outcome == Outcome::Failed => priority,
                 // It has an answer to be going on with.
-                Some(fact) if fact.expires_at <= at => BACKGROUND,
-                Some(_) => continue,
+                Some(_) => BACKGROUND,
             };
             let queued = entity.jobs.iter().find(|(name, _)| name == source.name());
             if queued.is_none_or(|(_, queued)| *queued > urgency) {
@@ -279,9 +281,13 @@ impl Service {
         if callers.len() >= MAX_CALLERS && !callers.contains_key(&caller) {
             // Whoever has been away an hour has a full allowance again anyway.
             callers.retain(|_, a| at.duration_since(a.at).as_secs_f64() < HOUR);
-            if callers.len() >= MAX_CALLERS {
-                work.retain(|w| !is_new(w));
-                return;
+            let fullest = callers
+                .iter()
+                .max_by(|(_, a), (_, b)| a.left.total_cmp(&b.left));
+            if callers.len() >= MAX_CALLERS
+                && let Some(fullest) = fullest.map(|(caller, _)| *caller)
+            {
+                callers.remove(&fullest);
             }
         }
         let allowance = callers.entry(caller).or_insert(Allowance {
@@ -305,20 +311,22 @@ impl Service {
 
     /// Sources that have yet to answer about an entity for the first time.
     fn outstanding<'a>(&'a self, entity: &'a Entity) -> impl Iterator<Item = &'a Arc<dyn Source>> {
-        self.sources.iter().filter(|source| {
-            entity.jobs.iter().any(|(name, _)| name == source.name())
-                && !entity.facts.iter().any(|f| f.source == source.name())
-        })
+        self.applicable(entity.kind)
+            .filter(|source| !entity.facts.iter().any(|f| f.source == source.name()))
     }
 
-    fn unfinished(&self, held: &Held) -> bool {
+    fn unfinished(&self, held: &Held, at: i64) -> bool {
         match held {
             Held::Nothing => false,
             Held::Entity(None) | Held::Ref(None, _) => true,
             Held::Entity(Some(entity)) | Held::Ref(_, Some(entity)) => {
-                entity.facts.is_empty() || self.outstanding(entity).next().is_some()
+                self.outstanding(entity).next().is_some()
             }
-            Held::Ref(Some(r), None) => r.outcome.is_none(),
+            Held::Ref(Some(r), None) => match r.outcome {
+                None => true,
+                Some(Outcome::Failed) => r.job.is_some() || r.expires_at <= at,
+                Some(_) => false,
+            },
         }
     }
 
@@ -353,8 +361,10 @@ impl Service {
                     expires_at: Some(r.expires_at),
                     ..plain(LookupStatus::NotFound, None)
                 },
-                Some(Outcome::Failed) => plain(LookupStatus::Pending, Some(LATEST)),
-                Some(Outcome::Found) | None => resolving(),
+                Some(Outcome::Failed) if r.job.is_none() && r.expires_at > at => {
+                    plain(LookupStatus::Pending, Some(LATEST))
+                }
+                Some(Outcome::Found | Outcome::Failed) | None => resolving(),
             },
             Held::Entity(Some(entity)) | Held::Ref(_, Some(entity)) => {
                 // The soonest any of them could have something to add.

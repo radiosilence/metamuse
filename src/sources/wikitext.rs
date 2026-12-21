@@ -104,7 +104,14 @@ fn rating(cell: &str) -> (Option<String>, Option<f64>, Option<f64>) {
     }
     let number = |s: &str| s.trim().parse::<f64>().ok().filter(|n| n.is_finite());
     let (score, best) = if let Some((score, best)) = printed.split_once('/') {
-        (number(score), number(best))
+        // Words can follow: `4/5 stars`.
+        let best = best.trim_start();
+        let end = best.find(|c: char| !c.is_ascii_digit() && c != '.');
+        // Without its maximum a score cannot be read.
+        match number(&best[..end.unwrap_or(best.len())]) {
+            Some(best) => (number(score), Some(best)),
+            None => (None, None),
+        }
     } else if let Some(percent) = printed.strip_suffix('%') {
         (number(percent), Some(100.0))
     } else {
@@ -147,8 +154,9 @@ fn cite(content: &str) -> Citation {
             .iter()
             .find_map(|name| t.get(name).map(text).filter(|v| !v.is_empty()))
     };
-    let dead = field(&["url-status"]).is_some_and(|s| s == "dead");
-    let archived = field(&["archive-url", "archiveurl"]).filter(|_| dead);
+    // Unless the original is said to be live it is dead, or somebody else's.
+    let live = field(&["url-status"]).is_some_and(|s| s == "live");
+    let archived = field(&["archive-url", "archiveurl"]).filter(|_| !live);
     let author = field(&["last", "last1"]).map(|last| match field(&["first", "first1"]) {
         Some(first) => format!("{first} {last}"),
         None => last,
@@ -447,6 +455,32 @@ mod tests {
         ] {
             reviews(source, ARTICLE);
         }
+    }
+
+    #[test]
+    fn words_after_a_maximum_do_not_hide_it() {
+        let read = |cell| {
+            let (_, score, best) = rating(cell);
+            (score, best)
+        };
+        assert_eq!(read("4/5 stars"), (Some(4.0), Some(5.0)));
+        assert_eq!(read("8.5/10"), (Some(8.5), Some(10.0)));
+        assert_eq!(read("4/five"), (None, None));
+    }
+
+    #[test]
+    fn an_archived_copy_is_linked_unless_the_original_is_live() {
+        let url = |status: &str| {
+            cite(&format!(
+                "{{{{cite web|url=https://zine.example/r|archive-url=https://web.archive.org/r{status}}}}}"
+            ))
+            .url
+        };
+        for status in ["", "|url-status=dead", "|url-status=usurped"] {
+            assert_eq!(url(status).as_deref(), Some("https://web.archive.org/r"));
+        }
+        let live = url("|url-status=live");
+        assert_eq!(live.as_deref(), Some("https://zine.example/r"));
     }
 
     #[test]

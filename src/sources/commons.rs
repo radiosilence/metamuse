@@ -42,6 +42,7 @@ impl Source for Commons {
             let mut answers = Vec::with_capacity(subjects.len());
             for subject in subjects {
                 let ids = &subject.ids;
+                let logo = ids.logo.as_deref();
                 let mut images: Vec<Image> = Vec::new();
                 let chosen: Vec<String> = [&ids.photo, &ids.logo]
                     .into_iter()
@@ -50,7 +51,7 @@ impl Source for Commons {
                     .collect();
                 if !chosen.is_empty() {
                     let pages = files(net, &[("titles", &chosen.join("|"))]).await?;
-                    images.extend(pages.iter().filter_map(image));
+                    images.extend(pages.iter().filter_map(|p| image(p, logo)));
                     // The API answers in its own order.
                     images.sort_by_key(|i| i.kind == ImageKind::Logo);
                 }
@@ -61,7 +62,8 @@ impl Source for Commons {
                         ("gcmtype", "file"),
                         ("gcmlimit", "50"),
                     ];
-                    for found in files(net, &query).await?.iter().filter_map(image) {
+                    let pages = files(net, &query).await?;
+                    for found in pages.iter().filter_map(|p| image(p, logo)) {
                         if !images.iter().any(|i| i.url == found.url) {
                             images.push(found);
                         }
@@ -93,11 +95,18 @@ async fn files(net: &Net, which: &[(&str, &str)]) -> Result<Vec<Value>, crate::n
     })
 }
 
-fn image(page: &Value) -> Option<Image> {
+/// `logo` is the file Wikidata says is one. Any other drawing in a category
+/// may be sheet music or a diagram, and is left out.
+fn image(page: &Value, logo: Option<&str>) -> Option<Image> {
     let info = &page["imageinfo"][0];
+    let named = page["title"].as_str().and_then(|t| t.strip_prefix("File:"));
     let kind = match info["mime"].as_str()? {
+        "image/jpeg" | "image/png" | "image/webp" | "image/svg+xml"
+            if named.is_some() && named == logo =>
+        {
+            ImageKind::Logo
+        }
         "image/jpeg" | "image/png" | "image/webp" => ImageKind::Photo,
-        "image/svg+xml" => ImageKind::Logo,
         _ => return None,
     };
     let (width, height) = (info["width"].as_i64()?, info["height"].as_i64()?);
@@ -134,7 +143,7 @@ mod tests {
     use serde_json::json;
 
     fn page(mime: &str, width: i64) -> Value {
-        json!({"imageinfo": [{
+        json!({"title": "File:X.jpg", "imageinfo": [{
             "mime": mime, "width": width, "height": 450,
             "url": "https://upload.wikimedia.org/x.jpg?utm_source=commons",
             "thumburl": "https://upload.wikimedia.org/960px-x.jpg?utm_source=commons",
@@ -147,7 +156,7 @@ mod tests {
 
     #[test]
     fn a_photograph_carries_its_author_and_licence() {
-        let image = image(&page("image/jpeg", 600)).expect("a photograph");
+        let image = image(&page("image/jpeg", 600), None).expect("a photograph");
         assert_eq!(image.url, "https://upload.wikimedia.org/x.jpg");
         assert_eq!(image.credit.as_deref(), Some("SteelersFan UK06"));
         assert_eq!(image.licence.as_deref(), Some("CC BY 3.0"));
@@ -155,9 +164,18 @@ mod tests {
     }
 
     #[test]
+    fn only_the_file_wikidata_names_is_a_logo() {
+        let kind = |mime, logo| image(&page(mime, 600), logo).map(|i| i.kind);
+        assert_eq!(kind("image/png", Some("X.jpg")), Some(ImageKind::Logo));
+        assert_eq!(kind("image/svg+xml", Some("X.jpg")), Some(ImageKind::Logo));
+        assert_eq!(kind("image/png", Some("Y.png")), Some(ImageKind::Photo));
+        assert_eq!(kind("image/svg+xml", None), None);
+    }
+
+    #[test]
     fn small_photographs_and_other_media_are_left_out() {
-        assert_eq!(image(&page("image/jpeg", 200)), None);
-        assert_eq!(image(&page("audio/ogg", 600)), None);
-        assert_eq!(image(&json!({"missing": true})), None);
+        assert_eq!(image(&page("image/jpeg", 200), None), None);
+        assert_eq!(image(&page("audio/ogg", 600), None), None);
+        assert_eq!(image(&json!({"missing": true}), None), None);
     }
 }

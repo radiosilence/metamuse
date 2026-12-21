@@ -8,10 +8,14 @@ CREATE TABLE entities (
     -- As MusicBrainz gave it when a name was matched; NULL when a caller gave
     -- the id. A caller's own spelling is never stored: it is not evidence.
     name       TEXT,
+    -- Where MusicBrainz has merged this id into another: the row that answers
+    -- for it, which is never itself merged.
+    merged_into INTEGER REFERENCES entities (id) ON DELETE CASCADE,
     asked_at   INTEGER NOT NULL,
     UNIQUE (kind, mbid)
 ) STRICT;
 CREATE INDEX entities_asked ON entities (asked_at);
+CREATE INDEX entities_merged ON entities (merged_into);
 
 -- What one source said about one entity, whole.
 CREATE TABLE facts (
@@ -28,7 +32,7 @@ CREATE TABLE facts (
 -- A caller's words for something, and which entity they turned out to mean.
 CREATE TABLE refs (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    -- The normalised words, so that two spellings share one search.
+    -- The words with case and spacing evened out: `model::Query::key`.
     key        TEXT NOT NULL UNIQUE,
     -- JSON of `model::Query`: the words as given, which the search sends.
     query      TEXT NOT NULL,

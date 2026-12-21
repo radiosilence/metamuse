@@ -107,7 +107,8 @@ async fn run(cli: Cli) -> Result<()> {
             let (schema, _workers) = open(store).await?;
             let options = server::Options {
                 behind_proxy,
-                any_host: !bind.ip().is_loopback(),
+                // A proxy passes on the name it is reached by.
+                any_host: behind_proxy || !bind.ip().is_loopback(),
             };
             let app =
                 server::router(schema, options).into_make_service_with_connect_info::<SocketAddr>();

@@ -257,10 +257,77 @@ async fn a_caller_past_its_allowance_is_put_off_and_others_are_not() {
     assert_eq!(work.len(), 1);
 }
 
+#[tokio::test]
+async fn a_newcomer_is_served_however_many_callers_there_are() {
+    let test = Test::new().await;
+    let new = || vec![Work::NewRef(Query::Artist { name: "Low".into() })];
+    for n in 0..=MAX_CALLERS as u32 {
+        let mut work = new();
+        let caller = Caller::new(std::net::Ipv4Addr::from(n).into());
+        test.service.allow(caller, &mut work);
+        assert_eq!(work.len(), 1, "caller {n} was refused");
+    }
+    assert_eq!(test.service.callers.lock().len(), MAX_CALLERS);
+}
+
+#[tokio::test]
+async fn an_id_that_was_merged_is_answered_under_the_current_one() {
+    const OLD: &str = "d8777deb-67a6-4670-83a7-335667c31f49";
+    let test = Test::stocked().await;
+    test.sources.on(
+        &format!("musicbrainz.org/ws/2/artist/{OLD}"),
+        json!({"id": RADIOHEAD, "name": "Radiohead"}),
+    );
+    let old = Ask::Entity {
+        kind: Kind::Artist,
+        mbid: OLD.into(),
+    };
+    let answer = test.one(old, LONG).await;
+    assert_eq!(answer.status, LookupStatus::Ready);
+    let known = answer.found.expect("ready");
+    assert_eq!(known.mbid, RADIOHEAD);
+    assert_eq!(known.all.genres, ["alternative rock", "art rock"]);
+}
+
+#[tokio::test]
+async fn a_source_never_asked_leaves_an_answer_incomplete() {
+    let test = Test::stocked().await;
+    test.one(radiohead(), LONG).await;
+    let forget = |c: &mut rusqlite::Connection| {
+        c.execute("DELETE FROM facts WHERE source = 'theaudiodb'", [])
+    };
+    test.service.db.run(forget).await.unwrap();
+    let answer = test.one(radiohead(), Duration::ZERO).await;
+    assert_eq!(answer.status, LookupStatus::Partial);
+    assert_eq!(answer.expires_at, None);
+    let answer = test.one(radiohead(), LONG).await;
+    assert_eq!(answer.status, LookupStatus::Ready);
+}
+
+#[tokio::test]
+async fn a_name_whose_search_failed_is_waited_for_when_tried_again() {
+    let test = Test::stocked().await;
+    let path = "musicbrainz.org/ws/2/artist";
+    test.sources.fails(path, StatusCode::BAD_REQUEST, json!({}));
+    let answer = test.one(named("Radiohead"), LONG).await;
+    assert_eq!(answer.status, LookupStatus::Pending);
+    test.sources.on(
+        path,
+        json!({"count": 1, "artists": [{"id": RADIOHEAD, "name": "Radiohead"}]}),
+    );
+    let expire = |c: &mut rusqlite::Connection| c.execute("UPDATE refs SET expires_at = 0", []);
+    test.service.db.run(expire).await.unwrap();
+    let answer = test.one(named("Radiohead"), LONG).await;
+    assert_eq!(answer.status, LookupStatus::Ready);
+}
+
 #[test]
 fn one_household_is_one_caller() {
     let caller = |a: &str| Caller::new(a.parse().unwrap());
-    assert_eq!(caller("2001:db8:1:2::1"), caller("2001:db8:1:2:ffff::9"));
-    assert_ne!(caller("2001:db8:1:2::1"), caller("2001:db8:1:3::1"));
+    assert_eq!(
+        caller("2001:db8:1:200::1"),
+        caller("2001:db8:1:2ff:ffff::9")
+    );
+    assert_ne!(caller("2001:db8:1:200::1"), caller("2001:db8:1:300::1"));
     assert_eq!(caller("::ffff:203.0.113.1"), caller("203.0.113.1"));
 }

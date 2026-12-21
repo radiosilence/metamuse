@@ -26,6 +26,7 @@ const USER_AGENT: &str = concat!(
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_REDIRECTS: usize = 5;
 /// The largest answer seen is an artist's recordings at 1.5 MB; past this a
 /// response is a mistake or an attack.
 const MAX_BODY: usize = 8 * 1024 * 1024;
@@ -49,7 +50,7 @@ const fn policy(host: &'static str, interval_ms: u64) -> Policy {
     }
 }
 
-/// Every host that may be contacted. One not listed here is refused.
+/// Every host that may be asked. One not listed here is refused.
 const POLICIES: &[Policy] = &[
     // One request a second, and it answers 503 to some of those.
     policy("musicbrainz.org", 1100),
@@ -277,13 +278,28 @@ pub fn interval(host: &str) -> Duration {
         .map_or(Duration::from_secs(1), |p| p.interval)
 }
 
+/// Whether a redirect to `host` is followed. The Cover Art Archive keeps its
+/// covers at archive.org, on whichever of its machines has them.
+fn followed(host: &str) -> bool {
+    POLICIES.iter().any(|p| p.host == host)
+        || host == "archive.org"
+        || host.ends_with(".archive.org")
+}
+
 fn client(https_only: bool) -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(TIMEOUT)
-        // The Cover Art Archive answers with a redirect to archive.org.
-        .redirect(reqwest::redirect::Policy::limited(5))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() > MAX_REDIRECTS {
+                attempt.error("too many redirects")
+            } else if attempt.url().host_str().is_some_and(followed) {
+                attempt.follow()
+            } else {
+                attempt.error("redirected to a host that is not listed")
+            }
+        }))
         .https_only(https_only)
         .build()
 }
@@ -368,6 +384,14 @@ mod tests {
             Some(Duration::ZERO)
         );
         assert_eq!(retry_after("soon"), None);
+    }
+
+    #[test]
+    fn redirects_are_followed_only_to_known_hosts() {
+        assert!(followed("ia800100.us.archive.org"));
+        assert!(followed("musicbrainz.org"));
+        assert!(!followed("notarchive.org"));
+        assert!(!followed("10.0.0.1"));
     }
 
     #[tokio::test]

@@ -176,6 +176,7 @@ impl Outcome {
 #[derive(Debug)]
 pub struct Entity {
     pub id: i64,
+    pub kind: Kind,
     pub name: Option<String>,
     pub mbid: String,
     pub asked_at: i64,
@@ -192,9 +193,11 @@ pub struct Fact {
     pub expires_at: i64,
 }
 
-const ENTITY_BY_MBID: &str =
-    "SELECT id, name, mbid, asked_at FROM entities WHERE kind = ?1 AND mbid = ?2";
-const ENTITY_BY_ID: &str = "SELECT id, name, mbid, asked_at FROM entities WHERE id = ?1";
+/// Both answer for an id merged into another with the one that replaced it.
+const ENTITY_BY_MBID: &str = "SELECT id, name, mbid, asked_at, kind FROM entities WHERE id =
+    (SELECT coalesce(merged_into, id) FROM entities WHERE kind = ?1 AND mbid = ?2)";
+const ENTITY_BY_ID: &str = "SELECT id, name, mbid, asked_at, kind FROM entities WHERE id =
+    (SELECT coalesce(merged_into, id) FROM entities WHERE id = ?1)";
 const FACTS: &str = "SELECT source, outcome, body, expires_at FROM facts WHERE entity_id = ?1";
 const ENTITY_JOBS: &str = "SELECT source, priority FROM jobs WHERE target = ?1 AND source <> ?2";
 
@@ -214,9 +217,18 @@ pub fn entity_by_id(conn: &Connection, id: i64) -> Result<Option<Entity>> {
     head.map(|head| filled(conn, head)).transpose()
 }
 
+/// The schema's CHECK admits nothing else.
+fn kind(row: &Row<'_>, column: usize) -> Result<Kind> {
+    Ok(match row.get::<_, String>(column)?.as_str() {
+        "artist" => Kind::Artist,
+        _ => Kind::Album,
+    })
+}
+
 fn head(row: &Row<'_>) -> Result<Entity> {
     Ok(Entity {
         id: row.get(0)?,
+        kind: kind(row, 4)?,
         name: row.get(1)?,
         mbid: row.get(2)?,
         asked_at: row.get(3)?,
@@ -343,10 +355,26 @@ pub fn queue(
                 source,
                 target,
                 priority,
-            } => push(tx, source, *target, *priority, now)?,
+            } => {
+                // It may have been evicted since the lookup read it, and a job
+                // for nothing would hold up its queue.
+                let table = if *source == RESOLVE {
+                    "refs"
+                } else {
+                    "entities"
+                };
+                let held = tx
+                    .prepare_cached(&format!("SELECT 1 FROM {table} WHERE id = ?1"))?
+                    .exists([target])?;
+                if held {
+                    push(tx, source, *target, *priority, now)?;
+                }
+            }
             Work::TouchEntity(id) => {
-                tx.prepare_cached("UPDATE entities SET asked_at = ?2 WHERE id = ?1")?
-                    .execute([*id, now])?;
+                tx.prepare_cached(
+                    "UPDATE entities SET asked_at = ?2 WHERE id = ?1 OR merged_into = ?1",
+                )?
+                .execute([*id, now])?;
             }
             Work::TouchRef(id) => {
                 tx.prepare_cached("UPDATE refs SET asked_at = ?2 WHERE id = ?1")?
@@ -365,7 +393,7 @@ fn push(tx: &Transaction<'_>, source: &str, target: i64, priority: i64, now: i64
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "the two callers have nothing else in common to bundle these into"
+    reason = "the callers have nothing else in common to bundle these into"
 )]
 fn add_entity(
     tx: &Transaction<'_>,
@@ -450,13 +478,7 @@ pub fn next_subjects(
     for (target, priority) in targets {
         let kind_and_mbid = conn
             .prepare_cached("SELECT kind, mbid FROM entities WHERE id = ?1")?
-            .query_row([target], |r| {
-                let kind = match r.get::<_, String>(0)?.as_str() {
-                    "artist" => Kind::Artist,
-                    _ => Kind::Album,
-                };
-                Ok((kind, r.get(1)?))
-            })
+            .query_row([target], |r| Ok((kind(r, 0)?, r.get(1)?)))
             .optional()?;
         // Evicting an entity takes its jobs with it.
         let Some((kind, mbid)) = kind_and_mbid else {
@@ -524,6 +546,10 @@ const ANSWER: &str = "INSERT INTO facts (entity_id, source, outcome, body, fetch
     ON CONFLICT (entity_id, source) DO UPDATE SET outcome = excluded.outcome,
         body = excluded.body, fetched_at = excluded.fetched_at, expires_at = excluded.expires_at";
 
+/// When a source this one needs is to be tried again, if it could not be asked.
+const NEED_FAILED: &str = "SELECT max(expires_at) FROM facts
+    WHERE entity_id = ?1 AND source IN (?2, ?3) AND outcome = 'failed'";
+
 /// Stores what a source said and takes the job off its queue.
 pub fn answer(
     tx: &Transaction<'_>,
@@ -532,6 +558,17 @@ pub fn answer(
     found: Option<&Found>,
     now: i64,
 ) -> Result<()> {
+    if found.is_none() {
+        // It was not told where to look, so finding nothing means nothing.
+        let needs = source.needs();
+        let need = |i: usize| needs.get(i).copied().unwrap_or("");
+        let until: Option<i64> = tx
+            .prepare_cached(NEED_FAILED)?
+            .query_row(params![target, need(0), need(1)], |r| r.get(0))?;
+        if let Some(until) = until {
+            return give_up(tx, source.name(), target, now, until);
+        }
+    }
     let (outcome, fresh_for) = match found {
         Some(_) => (
             Outcome::Found,
@@ -549,6 +586,39 @@ pub fn answer(
     ])?;
     tx.prepare_cached(DONE)?
         .execute(params![source.name(), target])?;
+    Ok(())
+}
+
+/// Moves an entity to the id MusicBrainz merged its own into. Every source is
+/// asked again with that, since few of them know an id that was given up.
+pub fn merged(
+    tx: &Transaction<'_>,
+    target: i64,
+    current: &str,
+    sources: &[Arc<dyn Source>],
+    limits: Limits,
+    now: i64,
+) -> Result<()> {
+    let old: Option<(Kind, Option<i64>)> = tx
+        .prepare_cached(
+            "SELECT kind, (SELECT min(priority) FROM jobs WHERE target = ?1 AND source <> ?2)
+             FROM entities WHERE id = ?1",
+        )?
+        .query_row(params![target, RESOLVE], |r| Ok((kind(r, 0)?, r.get(1)?)))
+        .optional()?;
+    if let Some((kind, priority)) = old {
+        let priority = priority.unwrap_or(BACKGROUND);
+        let id = add_entity(tx, kind, current, None, sources, priority, limits, now)?;
+        tx.prepare_cached("UPDATE entities SET merged_into = NULL WHERE id = ?1")?
+            .execute([id])?;
+        tx.prepare_cached(
+            "UPDATE entities SET merged_into = ?2
+             WHERE (id = ?1 OR merged_into = ?1) AND id <> ?2",
+        )?
+        .execute([target, id])?;
+    }
+    tx.prepare_cached("DELETE FROM jobs WHERE target = ?1 AND source <> ?2")?
+        .execute(params![target, RESOLVE])?;
     Ok(())
 }
 
@@ -589,7 +659,11 @@ pub fn failed(
             .execute(params![source, target, now + pause])?;
         return Ok(false);
     }
-    let until = now + FAILED_FOR;
+    give_up(tx, source, target, now, now + FAILED_FOR)?;
+    Ok(true)
+}
+
+fn give_up(tx: &Transaction<'_>, source: &str, target: i64, now: i64, until: i64) -> Result<()> {
     if source == RESOLVE {
         tx.prepare_cached(GIVE_UP_REF)?.execute([target, until])?;
     } else {
@@ -597,7 +671,7 @@ pub fn failed(
             .execute(params![target, source, now, until])?;
     }
     tx.prepare_cached(DONE)?.execute(params![source, target])?;
-    Ok(true)
+    Ok(())
 }
 
 /// Records what some words mean, and queues every source for an entity they
@@ -828,6 +902,64 @@ mod tests {
             )
             .unwrap();
         assert_eq!(orphans, 0);
+    }
+
+    #[test]
+    fn nothing_is_queued_for_what_was_evicted_meanwhile() {
+        let mut test = Test::new();
+        test.ask(Kind::Artist, RADIOHEAD, BACKGROUND, LIMITS, 0);
+        let target = test.radiohead().id;
+        let full = Limits {
+            entities: 1,
+            refs: 1,
+        };
+        let work = [
+            Work::NewEntity {
+                kind: Kind::Artist,
+                mbid: "new".into(),
+            },
+            Work::Fetch {
+                source: "musicbrainz",
+                target,
+                priority: INTERACTIVE,
+            },
+        ];
+        let tx = write(&mut test.conn).unwrap();
+        queue(&tx, &work, &test.sources, BACKGROUND, full, 1).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(test.next("musicbrainz", 2), ["new"]);
+    }
+
+    #[test]
+    fn a_source_that_was_not_told_where_to_look_has_not_said_there_is_nothing() {
+        let mut test = Test::new();
+        test.ask(Kind::Artist, RADIOHEAD, INTERACTIVE, LIMITS, 0);
+        assert!(test.fail("wikidata", false, 0));
+        test.answer("wikipedia", None, 1);
+        test.answer("theaudiodb", None, 1);
+        let entity = test.radiohead();
+        let fact = |name: &str| entity.facts.iter().find(|f| f.source == name).unwrap();
+        assert_eq!(fact("wikipedia").outcome, Outcome::Failed);
+        assert_eq!(fact("wikipedia").expires_at, fact("wikidata").expires_at);
+        assert_eq!(fact("theaudiodb").outcome, Outcome::Missing);
+    }
+
+    #[test]
+    fn a_merged_id_is_answered_by_the_one_that_replaced_it() {
+        let mut test = Test::new();
+        test.ask(Kind::Artist, "older", INTERACTIVE, LIMITS, 0);
+        test.ask(Kind::Artist, "old", INTERACTIVE, LIMITS, 0);
+        for (from, to) in [("older", "old"), ("old", RADIOHEAD)] {
+            let id = entity(&test.conn, Kind::Artist, from).unwrap().unwrap().id;
+            let tx = write(&mut test.conn).unwrap();
+            merged(&tx, id, to, &test.sources, LIMITS, 1).unwrap();
+            tx.commit().unwrap();
+        }
+        for mbid in ["older", "old", RADIOHEAD] {
+            let held = entity(&test.conn, Kind::Artist, mbid).unwrap().unwrap();
+            assert_eq!(held.mbid, RADIOHEAD);
+        }
+        assert_eq!(test.next("wikidata", 2), [RADIOHEAD]);
     }
 
     #[test]

@@ -104,12 +104,16 @@ async fn fetch(
     let at = now();
     match asked {
         Ok(answers) => {
+            let (sources, limits) = (service.sources.clone(), service.limits);
             service
                 .db
                 .run(move |c| {
                     let tx = store::write(c)?;
                     for (target, found) in targets.iter().zip(&answers) {
-                        store::answer(&tx, &*source, *target, found.as_ref(), at)?;
+                        match found.as_ref().and_then(|f| f.merged_into.as_deref()) {
+                            Some(id) => store::merged(&tx, *target, id, &sources, limits, at)?,
+                            None => store::answer(&tx, &*source, *target, found.as_ref(), at)?,
+                        }
                     }
                     tx.commit()
                 })
