@@ -48,7 +48,12 @@ enum Command {
         #[arg(long, env = "PUBLIC_BIND_ADDR", requires = "public_key")]
         public_bind: Option<SocketAddr>,
         /// What requests to the public address carry, as a bearer token
-        #[arg(long, env = "PUBLIC_KEY", hide_env_values = true, value_parser = key)]
+        #[arg(
+            long,
+            env = "PUBLIC_KEY",
+            hide_env_values = true,
+            requires = "public_bind"
+        )]
         public_key: Option<String>,
         #[command(flatten)]
         store: Store,
@@ -111,6 +116,7 @@ async fn run(cli: Cli) -> Result<()> {
             public_key,
             store,
         } => {
+            let public_key = public_key.as_deref().map(key).transpose()?;
             // Before the database opens, so that a SIGTERM meanwhile is heard.
             let term = signal(SignalKind::terminate()).context("installing the SIGTERM handler")?;
             let (schema, _workers) = open(store).await?;
@@ -176,11 +182,14 @@ async fn listen(
         .into_future())
 }
 
-/// An empty key would let anybody in who sent an empty one.
-fn key(key: &str) -> Result<String, String> {
-    if key.len() < 16 || !key.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err("a key is at least 16 printable characters without spaces".into());
-    }
+/// An empty key would let in anybody who sent an empty one. Checked here, since
+/// clap's own message for a bad value quotes it.
+fn key(key: &str) -> Result<String> {
+    let key = key.trim();
+    anyhow::ensure!(
+        key.len() >= 16 && key.bytes().all(|b| b.is_ascii_graphic()),
+        "PUBLIC_KEY must be at least 16 printable characters without spaces"
+    );
     Ok(key.to_string())
 }
 

@@ -204,7 +204,8 @@ async fn graphql_get(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|held| held.split(',').any(|tag| tag.trim() == etag));
     let headers = [
-        (header::CACHE_CONTROL, format!("public, max-age={max_age}")),
+        // A shared cache would hand it to callers without the key.
+        (header::CACHE_CONTROL, format!("private, max-age={max_age}")),
         (header::ETAG, etag),
     ];
     if unchanged {

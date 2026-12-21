@@ -61,7 +61,10 @@ export function createMetamuse(
     opts.published &&
     new k8s.core.v1.Secret(
       `${NAME}-key`,
-      { metadata: { name: `${NAME}-key`, namespace }, stringData: { key: opts.published.key } },
+      {
+        metadata: { name: `${NAME}-key`, namespace },
+        stringData: { key: pulumi.output(opts.published.key).apply(usable) },
+      },
       options,
     );
 
@@ -230,6 +233,15 @@ export function createMetamuse(
 }
 
 const rule = (from: object[], port: number) => ({ from, ports: [{ protocol: "TCP", port }] });
+
+/** The server refuses to start on a key it cannot use; this fails sooner. */
+export function usable(key: string) {
+  const trimmed = key.trim();
+  if (!/^[\x21-\x7e]{16,}$/.test(trimmed)) {
+    throw new Error("metamuse's key must be at least 16 printable characters without spaces");
+  }
+  return trimmed;
+}
 
 /**
  * Who may connect, and to which port. An empty `from` would admit everybody, so

@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { ingress } from "./metamuse.ts";
+import { ingress, usable } from "./metamuse.ts";
 
 const koan = { "app.kubernetes.io/name": "koan" };
 const inside = { from: [{ podSelector: { matchLabels: koan } }], ports: [{ protocol: "TCP", port: 8080 }] };
@@ -13,4 +13,9 @@ it("admits only the callers named to the port that needs no key", () => {
 
 it("admits nobody when nobody is named", () => {
   expect(ingress([], false)).toEqual([]);
+});
+
+it("takes a key the server will, and never repeats one it will not", () => {
+  expect(usable("0123456789abcdef\n")).toBe("0123456789abcdef");
+  expect(() => usable("a secret")).toThrow(/^(?!.*a secret)/);
 });
