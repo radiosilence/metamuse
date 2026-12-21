@@ -104,15 +104,16 @@ fn found(entity: Entity) -> Found {
         }
     }
     links.truncate(MAX_LINKS);
-    let deezer = links.iter().find_map(|link| {
-        let id = link.url.split_once("deezer.com/artist/")?.1;
-        (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then(|| id.to_string())
-    });
+    let deezer = links
+        .iter()
+        .find_map(|link| number(link.url.split_once("deezer.com/artist/")?.1));
+    let apple = links.iter().find_map(|link| apple(&link.url));
     Found {
         name: Some(entity.name),
         disambiguation: filled(entity.disambiguation),
         ids: Ids {
             deezer,
+            apple,
             ..Ids::default()
         },
         genres: genres
@@ -123,6 +124,21 @@ fn found(entity: Entity) -> Found {
         links,
         ..Found::default()
     }
+}
+
+fn number(id: &str) -> Option<String> {
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then(|| id.to_string())
+}
+
+/// The artist's id in an address at Apple: `/us/artist/657515`, with a name
+/// before it, or `id` as iTunes wrote them.
+fn apple(url: &str) -> Option<String> {
+    let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
+    if !matches!(host, "music.apple.com" | "itunes.apple.com") || !path.contains("artist/") {
+        return None;
+    }
+    let last = path.split(['?', '#']).next()?.rsplit('/').next()?;
+    number(last.strip_prefix("id").unwrap_or(last))
 }
 
 /// What a caller's words turned out to mean.
@@ -478,6 +494,20 @@ mod tests {
         assert!(credited(&credit, &fold("Brian Eno and David Byrne")));
         assert!(credited(&credit, &fold("David Byrne")));
         assert!(!credited(&credit, &fold("Brian")));
+    }
+
+    #[test]
+    fn an_artists_id_is_read_from_either_of_apples_addresses() {
+        let id = |url| apple(url);
+        for url in [
+            "https://music.apple.com/us/artist/657515",
+            "https://music.apple.com/gb/artist/radiohead/657515?uo=4",
+            "https://itunes.apple.com/us/artist/id657515",
+        ] {
+            assert_eq!(id(url).as_deref(), Some("657515"), "{url}");
+        }
+        assert_eq!(id("https://music.apple.com/us/album/657515"), None);
+        assert_eq!(id("https://apple.example/us/artist/657515"), None);
     }
 
     #[test]

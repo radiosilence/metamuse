@@ -43,6 +43,18 @@ enum Command {
         /// proxy in front writes it
         #[arg(long, env = "BEHIND_PROXY")]
         behind_proxy: bool,
+        /// A second address, for a proxy that publishes this: every request to
+        /// it needs the key, and its callers' addresses are the proxy's word
+        #[arg(long, env = "PUBLIC_BIND_ADDR", requires = "public_key")]
+        public_bind: Option<SocketAddr>,
+        /// What requests to the public address carry, as a bearer token
+        #[arg(
+            long,
+            env = "PUBLIC_KEY",
+            hide_env_values = true,
+            requires = "public_bind"
+        )]
+        public_key: Option<String>,
         #[command(flatten)]
         store: Store,
     },
@@ -100,8 +112,11 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Serve {
             bind,
             behind_proxy,
+            public_bind,
+            public_key,
             store,
         } => {
+            let public_key = public_key.as_deref().map(key).transpose()?;
             // Before the database opens, so that a SIGTERM meanwhile is heard.
             let term = signal(SignalKind::terminate()).context("installing the SIGTERM handler")?;
             let (schema, _workers) = open(store).await?;
@@ -109,22 +124,36 @@ async fn run(cli: Cli) -> Result<()> {
                 behind_proxy,
                 // A proxy passes on the name it is reached by.
                 any_host: behind_proxy || !bind.ip().is_loopback(),
+                key: None,
             };
-            let app =
-                server::router(schema, options).into_make_service_with_connect_info::<SocketAddr>();
-            let listener = tokio::net::TcpListener::bind(bind)
-                .await
-                .with_context(|| format!("binding {bind}"))?;
-            tracing::info!(%bind, "listening");
-            let (stopping, stopped) = tokio::sync::oneshot::channel();
-            let serving = axum::serve(listener, app).with_graceful_shutdown(async move {
-                stop(term).await;
-                let _ = stopping.send(());
+            let (stopping, stopped) = tokio::sync::watch::channel(false);
+            let mut serving = tokio::task::JoinSet::new();
+            serving.spawn(listen(bind, schema.clone(), options, stopped.clone()).await?);
+            if let Some(bind) = public_bind {
+                let options = server::Options {
+                    behind_proxy: true,
+                    any_host: true,
+                    key: public_key.map(Into::into),
+                };
+                serving.spawn(listen(bind, schema, options, stopped).await?);
+            }
+            tokio::spawn({
+                let stopping = stopping.clone();
+                async move {
+                    stop(term).await;
+                    stopping.send_replace(true);
+                }
             });
+            let mut stopped = stopping.subscribe();
             tokio::select! {
-                served = serving => served.context("serving"),
+                served = async {
+                    while let Some(served) = serving.join_next().await {
+                        served.context("serving")?.context("serving")?;
+                    }
+                    Ok(())
+                } => served,
                 () = async {
-                    let _ = stopped.await;
+                    let _ = stopped.wait_for(|stopping| *stopping).await;
                     tokio::time::sleep(FINISH).await;
                 } => {
                     tracing::warn!("requests were still open after {FINISH:?}");
@@ -133,6 +162,35 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
     }
+}
+
+async fn listen(
+    bind: SocketAddr,
+    schema: api::MusicSchema,
+    options: server::Options,
+    mut stopped: tokio::sync::watch::Receiver<bool>,
+) -> Result<impl Future<Output = std::io::Result<()>> + use<>> {
+    let listener = tokio::net::TcpListener::bind(bind)
+        .await
+        .with_context(|| format!("binding {bind}"))?;
+    tracing::info!(%bind, "listening");
+    let app = server::router(schema, options).into_make_service_with_connect_info::<SocketAddr>();
+    Ok(axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = stopped.wait_for(|stopping| *stopping).await;
+        })
+        .into_future())
+}
+
+/// An empty key would let in anybody who sent an empty one. Checked here, since
+/// clap's own message for a bad value quotes it.
+fn key(key: &str) -> Result<String> {
+    let key = key.trim();
+    anyhow::ensure!(
+        key.len() >= 16 && key.bytes().all(|b| b.is_ascii_graphic()),
+        "PUBLIC_KEY must be at least 16 printable characters without spaces"
+    );
+    Ok(key.to_string())
 }
 
 async fn open(store: Store) -> Result<(api::MusicSchema, tokio::task::JoinSet<()>)> {

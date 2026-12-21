@@ -1,6 +1,6 @@
 # metamuse
 
-Music metadata from many sources, answered from one shared cache: biographies, pictures, genres, review scores, similar artists, controversies and links, for artists and albums.
+Music metadata from many sources, answered from one shared cache: biographies, pictures, video clips, genres, review scores, similar artists, controversies and links, for artists and albums.
 
 A music player that wants this for a whole library would otherwise have to know a dozen APIs and the rate limit of each. metamuse asks them once, at the pace each allows, and answers from its cache, so a client can ask about ten thousand albums without counting requests.
 
@@ -19,6 +19,8 @@ cargo run --release -- schema     # print the GraphQL schema
 |---|---|---|
 | `BIND_ADDR` | `127.0.0.1:8080` | Address `serve` listens on |
 | `BEHIND_PROXY` | `false` | Take each caller's address from the last `X-Forwarded-For`. Set it only behind a proxy that writes one |
+| `PUBLIC_BIND_ADDR` | | A second address, for a proxy to publish. Every request to it needs the key, and the last `X-Forwarded-For` is believed |
+| `PUBLIC_KEY` | | What those requests carry as `Authorization: Bearer`. At least 16 characters |
 | `DATABASE_PATH` | `metamuse.db` | SQLite file holding the cache and the queue. One process at a time |
 | `MAX_ENTITIES` | `100000` | Artists and albums kept before those longest unasked for make way |
 | `RUST_LOG` | `metamuse=info,warn` | Log filter |
@@ -39,7 +41,7 @@ const metamuse = createMetamuse(provider, namespace, {
 // metamuse.url is where those callers reach it.
 ```
 
-Only the pods named in `callers` can connect. A `hostname` publishes it through Traefik as well, to anybody: there is no sign-in.
+Only the pods named in `callers` can connect. `published: { hostname, key }` publishes it through Traefik as well, to whoever has the key.
 
 ## Asking
 
@@ -79,16 +81,17 @@ Over GET, a complete answer carries an `ETag` and a `Cache-Control` that runs un
 | Source | Gives |
 |---|---|
 | MusicBrainz | Names, genres, links, and the search that turns a name into an id |
-| Wikidata | Which article, picture category and Deezer page belong to an id |
+| Wikidata | Which article, picture category, Deezer page and Apple artist belong to an id |
 | Wikipedia | Biographies and descriptions, controversy sections, and the scores in an album's table of reviews |
 | Wikimedia Commons | Photographs, with author and licence |
 | Cover Art Archive | Front covers |
 | TheAudioDB | Pictures, logos, banners and backgrounds |
 | ListenBrainz | Similar artists, with their ids |
 | Deezer | An artist's picture and related artists |
+| iTunes | Previews of an artist's music videos, as MP4 |
 | CritiqueBrainz | Reviews under Creative Commons licences, in full |
 
-Every text and picture names its source, and its licence where it has one. Pictures are linked to where they are kept.
+Every text and picture names its source, and its licence where it has one. Pictures and video are linked to where they are kept. Apple offers its previews for streaming beside a link to the video, so show each `motion` item with its `link`.
 
 ## How it is put together
 
@@ -110,7 +113,7 @@ Adding a source is a file implementing `Source`, a line in `registry()` in `src/
 
 ## Security
 
-Anybody who can reach it can use it, so everything a caller drives is bounded: 100 refs, depth and complexity for each query, 5,000 new lookups an hour for each caller, 128 requests in flight, and the number of artists and albums kept. The hosts it asks are those listed in `src/net.rs`, and archive.org where the Cover Art Archive redirects to it; nothing a caller sends chooses one.
+Anybody who can reach `BIND_ADDR` can use it, and `PUBLIC_BIND_ADDR` needs the key. Either way everything a caller drives is bounded: 100 refs, depth and complexity for each query, 5,000 new lookups an hour for each caller, 128 requests in flight, and the number of artists and albums kept. The hosts it asks are those listed in `src/net.rs`, and archive.org where the Cover Art Archive redirects to it; nothing a caller sends chooses one.
 
 ## Licence
 

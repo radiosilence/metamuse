@@ -418,6 +418,7 @@ impl Service {
             all.genres.extend(found.genres);
             all.texts.extend(found.texts);
             all.images.extend(found.images);
+            all.motion.extend(found.motion);
             all.reviews.extend(found.reviews);
             all.controversies.extend(found.controversies);
             all.links.extend(found.links);

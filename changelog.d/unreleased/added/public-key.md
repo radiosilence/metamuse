@@ -1,0 +1,1 @@
+- **It can be published behind a key.** `PUBLIC_BIND_ADDR` opens a second address where every request must carry `PUBLIC_KEY` as a bearer token. The Pulumi package's `published` option puts that address behind Traefik, and pods inside the cluster still need no key.

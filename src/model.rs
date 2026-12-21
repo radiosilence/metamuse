@@ -46,6 +46,8 @@ pub struct Found {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<Image>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub motion: Vec<Motion>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub reviews: Vec<Review>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub similar: Vec<Similar>,
@@ -71,6 +73,9 @@ pub struct Ids {
     pub logo: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deezer: Option<String>,
+    /// An artist in iTunes and Apple Music, which share their ids.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub apple: Option<String>,
 }
 
 impl Ids {
@@ -82,6 +87,7 @@ impl Ids {
             photo: self.photo.or(other.photo),
             logo: self.logo.or(other.logo),
             deezer: self.deezer.or(other.deezer),
+            apple: self.apple.or(other.apple),
         }
     }
 }
@@ -118,6 +124,28 @@ pub struct Image {
     pub source: String,
     pub credit: Option<String>,
     pub licence: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Enum)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionKind {
+    /// Part of a music video, with its sound.
+    MusicVideo,
+}
+
+/// A moving picture, as an MP4 to stream from its source.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, SimpleObject)]
+pub struct Motion {
+    pub url: String,
+    /// A still to show before it plays.
+    pub poster_url: Option<String>,
+    pub title: Option<String>,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub kind: MotionKind,
+    pub source: String,
+    /// The whole of it at the source, to be linked to wherever this is shown.
+    pub link: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, SimpleObject)]

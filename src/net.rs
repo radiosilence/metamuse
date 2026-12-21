@@ -63,6 +63,8 @@ const POLICIES: &[Policy] = &[
     policy("critiquebrainz.org", 1000),
     // 50 requests in 5 seconds.
     policy("api.deezer.com", 200),
+    // About 20 requests a minute.
+    policy("itunes.apple.com", 3100),
     // 30 requests a minute on the free key.
     policy("www.theaudiodb.com", 2100),
 ];
@@ -97,6 +99,8 @@ struct Host {
 struct Clock {
     next: Instant,
     refusals: u32,
+    /// `refusals` before the last answer, in case that turns out to be one.
+    before: u32,
 }
 
 impl Clock {
@@ -110,7 +114,13 @@ impl Clock {
     }
 
     fn answered(&mut self) {
-        self.refusals = 0;
+        self.before = std::mem::take(&mut self.refusals);
+    }
+
+    /// The last answer was a refusal in other words.
+    fn refused_after_all(&mut self, now: Instant, interval: Duration) {
+        self.refusals = self.before;
+        self.refused(now, interval, None);
     }
 
     fn refused(&mut self, now: Instant, interval: Duration, retry_after: Option<Duration>) {
@@ -258,10 +268,11 @@ impl Net {
             })
     }
 
-    /// Pauses `host` for a refusal it sent with a 200, as Wikimedia does.
+    /// Pauses `host` for a refusal sent as something else: Wikimedia's come
+    /// with a 200, and Apple's with a 403.
     pub fn refused(&self, host: &str, reason: String) -> FetchError {
         if let Some(h) = self.hosts.get(host) {
-            h.clock.lock().refused(Instant::now(), h.interval, None);
+            h.clock.lock().refused_after_all(Instant::now(), h.interval);
         }
         FetchError::Unavailable {
             host: host.to_string(),
@@ -314,6 +325,7 @@ fn hosts(interval: impl Fn(&Policy) -> Duration) -> HashMap<&'static str, Host> 
                 clock: Mutex::new(Clock {
                     next: Instant::now(),
                     refusals: 0,
+                    before: 0,
                 }),
             };
             (p.host, host)
@@ -340,6 +352,7 @@ mod tests {
         Clock {
             next: now,
             refusals: 0,
+            before: 0,
         }
     }
 
@@ -366,6 +379,17 @@ mod tests {
         assert_eq!(clock.next, now + MAX_BACKOFF);
         clock.answered();
         assert_eq!(clock.refusals, 0);
+    }
+
+    #[test]
+    fn a_refusal_sent_as_an_answer_doubles_the_pause_too() {
+        let now = Instant::now();
+        let mut clock = clock(now);
+        for pause in [2, 4, 8] {
+            clock.answered();
+            clock.refused_after_all(now, SECOND);
+            assert_eq!(clock.next, now + pause * SECOND);
+        }
     }
 
     #[test]

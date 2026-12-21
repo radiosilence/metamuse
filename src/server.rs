@@ -35,7 +35,7 @@ const IN_FLIGHT: usize = 128;
 /// A day at most, so that a new source is noticed.
 const MAX_AGE: i64 = 24 * 60 * 60;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Default)]
 pub struct Options {
     /// Believe the last `X-Forwarded-For`, which a proxy in front wrote.
     pub behind_proxy: bool,
@@ -43,6 +43,8 @@ pub struct Options {
     /// page could otherwise reach it by rebinding its own name, unless a proxy
     /// is what connects.
     pub any_host: bool,
+    /// What a request must carry as `Authorization: Bearer`, if anything.
+    pub key: Option<Arc<str>>,
 }
 
 pub fn router(schema: MusicSchema, options: Options) -> Router {
@@ -63,12 +65,16 @@ pub fn router(schema: MusicSchema, options: Options) -> Router {
         Arc::new(LocalSessionManager::default()),
         config,
     );
+    let key = options.key;
     Router::new()
         .route("/graphql", get(graphql_get).post(graphql_post))
         .with_state(schema)
         .nest_service("/mcp", mcp)
         .layer(middleware::from_fn(move |request, next| {
             identify(options.behind_proxy, request, next)
+        }))
+        .layer(middleware::from_fn(move |request, next| {
+            authorise(key.clone(), request, next)
         }))
         .layer(
             ServiceBuilder::new()
@@ -91,6 +97,30 @@ pub fn router(schema: MusicSchema, options: Options) -> Router {
         // Outside the limit, so that a busy server is not restarted for it.
         .route("/healthz", get(|| async { "ok" }))
         .layer(CompressionLayer::new())
+}
+
+async fn authorise(key: Option<Arc<str>>, request: Request, next: Next) -> Response {
+    let Some(key) = key else {
+        return next.run(request).await;
+    };
+    let given = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.as_bytes().split_at_checked(7))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case(b"bearer "));
+    if given.is_some_and(|(_, given)| same(given, key.as_bytes())) {
+        return next.run(request).await;
+    }
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Bearer")],
+    )
+        .into_response()
+}
+
+/// Takes as long whichever byte differs, so that its time gives no key away.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0, |all, (a, b)| all | (a ^ b)) == 0
 }
 
 /// Works out who is asking, for the limit on new lookups.
@@ -174,7 +204,8 @@ async fn graphql_get(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|held| held.split(',').any(|tag| tag.trim() == etag));
     let headers = [
-        (header::CACHE_CONTROL, format!("public, max-age={max_age}")),
+        // A shared cache would hand it to callers without the key.
+        (header::CACHE_CONTROL, format!("private, max-age={max_age}")),
         (header::ETAG, etag),
     ];
     if unchanged {
