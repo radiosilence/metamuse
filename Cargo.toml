@@ -1,0 +1,43 @@
+[package]
+name = "metamuse"
+version = "0.1.0"
+edition = "2024"
+description = "Music metadata from many sources, answered from one shared cache over GraphQL and MCP"
+repository = "https://github.com/radiosilence/metamuse"
+license = "MIT"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+
+[dependencies]
+anyhow = "1.0.105"
+async-graphql = { version = "7.2.1", default-features = false }
+axum = "0.8.9"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+fastrand = "2.5.0"
+futures-util = "0.3.34"
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
+mimalloc = "0.1.52"
+parking_lot = "0.13.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["form", "json", "gzip", "query", "rustls"] }
+rmcp = { version = "3.16.0", default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+schemars = "1.2.3"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tokio = { version = "1.55.0", features = ["full"] }
+tower = { version = "0.5.3", features = ["limit", "load-shed"] }
+tower-http = { version = "0.7.1", features = ["catch-panic", "compression-gzip", "compression-br", "limit", "timeout"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+unicode-normalization = "0.1.26"
+
+[dev-dependencies]
+tempfile = "3.27.0"

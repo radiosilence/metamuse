@@ -1,0 +1,155 @@
+//! Where the data comes from. Each API is one file implementing [`Source`]
+//! and one line in [`registry`].
+
+mod commons;
+mod cover_art;
+mod critiquebrainz;
+mod deezer;
+mod listenbrainz;
+pub mod musicbrainz;
+mod theaudiodb;
+mod wikidata;
+mod wikimedia;
+mod wikipedia;
+mod wikitext;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::future::BoxFuture;
+
+use crate::model::{Found, Ids, Kind};
+use crate::net::{FetchError, Net};
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// What a source is asked about: an entity, and where the sources it
+/// [`needs`](Source::needs) said to look.
+#[derive(Debug, Clone)]
+pub struct Subject {
+    pub kind: Kind,
+    pub mbid: String,
+    pub ids: Ids,
+}
+
+/// One answer for each subject asked about, in the same order; `None` where
+/// the source has nothing, which is remembered as such.
+pub type Answers = Result<Vec<Option<Found>>, FetchError>;
+
+pub trait Source: Send + Sync {
+    /// Stored beside everything it said, so it never changes.
+    fn name(&self) -> &'static str;
+
+    /// The host whose pace decides how long its queue takes.
+    fn host(&self) -> &'static str;
+
+    fn kinds(&self) -> &'static [Kind] {
+        &[Kind::Artist, Kind::Album]
+    }
+
+    /// Sources to hear from first, because they give the ids this one needs.
+    fn needs(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Subjects one round of requests can cover.
+    fn batch(&self) -> usize {
+        1
+    }
+
+    /// How long an answer is served before it is asked for again.
+    fn fresh_for(&self) -> Duration {
+        30 * DAY
+    }
+
+    fn fetch<'a>(&'a self, net: &'a Net, subjects: &'a [Subject]) -> BoxFuture<'a, Answers>;
+}
+
+/// Every source, in the order their answers are preferred: the first with a
+/// name names the entity, and lists run in this order.
+pub fn registry() -> Vec<Arc<dyn Source>> {
+    vec![
+        Arc::new(musicbrainz::MusicBrainz),
+        Arc::new(wikidata::Wikidata),
+        Arc::new(wikipedia::Wikipedia),
+        Arc::new(commons::Commons),
+        Arc::new(cover_art::CoverArtArchive),
+        Arc::new(theaudiodb::TheAudioDb),
+        // Before Deezer, since its similar artists carry ids.
+        Arc::new(listenbrainz::ListenBrainz),
+        Arc::new(deezer::Deezer),
+        Arc::new(critiquebrainz::CritiqueBrainz),
+    ]
+}
+
+/// The text of a fragment of HTML, on one line.
+fn plain(html: &str) -> String {
+    let mut text = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            c if !in_tag => text.push(c),
+            _ => {}
+        }
+    }
+    // `&amp;` last, so that an escaped entity is not unescaped twice.
+    let text = text
+        .replace("&nbsp;", " ")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#039;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The first `limit` characters or so of a text, ending on a whole word.
+fn excerpt(text: &str, limit: usize) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let Some((cut, _)) = text.char_indices().nth(limit) else {
+        return text;
+    };
+    let end = text[..cut].rfind(' ').unwrap_or(cut);
+    format!("{}…", text[..end].trim_end_matches([',', ';', ':', '.']))
+}
+
+fn filled(value: Option<String>) -> Option<String> {
+    value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_source_is_registered_after_the_sources_it_needs() {
+        let mut seen = Vec::new();
+        for source in registry() {
+            for need in source.needs() {
+                assert!(seen.contains(need), "{} needs {need}", source.name());
+            }
+            assert!(!seen.contains(&source.name()), "{} twice", source.name());
+            seen.push(source.name());
+        }
+    }
+
+    #[test]
+    fn html_becomes_its_text() {
+        assert_eq!(
+            plain("<a href=\"//x\">Michell\n Zappa</a> &amp; co &amp;lt;"),
+            "Michell Zappa & co &lt;"
+        );
+    }
+
+    #[test]
+    fn an_excerpt_ends_on_a_whole_word() {
+        assert_eq!(excerpt("one two, three", 10), "one two…");
+        assert_eq!(excerpt("one  two", 10), "one two");
+        assert_eq!(excerpt("ééééé", 3), "ééé…");
+    }
+}

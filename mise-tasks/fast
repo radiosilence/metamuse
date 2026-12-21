@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+#MISE description="The checks that take seconds, run before every push; CI runs the rest"
+set -euo pipefail
+git diff --quiet Cargo.lock || { echo 'Cargo.lock has uncommitted changes'; exit 1; }
+cargo fmt --all -- --check

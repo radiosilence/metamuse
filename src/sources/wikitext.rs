@@ -1,0 +1,492 @@
+//! The reviews in a Wikipedia article's source.
+//!
+//! An album's article has one or two `{{Album ratings}}` tables, each row a
+//! publication, a score and a citation:
+//!
+//! ```text
+//! | rev1 = ''[[Chicago Tribune]]''
+//! | rev1score = {{Rating|3.5|4}}<ref name="Tribreview"/>
+//! ```
+//!
+//! The citation, there or wherever in the article it is defined, holds the
+//! review's address, critic and date. People write these by hand, so a row
+//! that cannot be read is left out and the rest are kept.
+
+use std::collections::HashMap;
+
+use jiff::fmt::strtime;
+
+use crate::model::Review;
+
+const TABLES: &[&str] = &["music ratings", "album ratings", "album reviews"];
+/// Rows a table may have; the template itself stops at 15.
+const MAX_ROWS: usize = 30;
+
+pub fn reviews(source: &str, article: &str) -> Vec<Review> {
+    let source = without(source, "<!--", "-->");
+    let citations = citations(&source);
+    let mut reviews: Vec<Review> = Vec::new();
+    for table in templates(&source).filter(|t| TABLES.contains(&t.name.as_str())) {
+        // Aggregators have parameters of their own.
+        for (key, publication, best) in [
+            ("mc", "Metacritic", 100.0),
+            ("adm", "AnyDecentMusic?", 10.0),
+        ] {
+            if let Some(cell) = table.get(key)
+                && let Some(mut review) = review(publication.into(), cell, &citations, article)
+            {
+                review.best = review.score.and(review.best.or(Some(best)));
+                reviews.push(review);
+            }
+        }
+        for row in 1..=MAX_ROWS {
+            let name = table.get(&format!("rev{row}")).map(text);
+            let cell = table.get(&format!("rev{row}score"));
+            if let (Some(name), Some(cell)) = (name, cell)
+                && !name.is_empty()
+            {
+                reviews.extend(review(name, cell, &citations, article));
+            }
+        }
+    }
+    reviews
+}
+
+fn review(
+    publication: String,
+    cell: &str,
+    citations: &HashMap<String, String>,
+    article: &str,
+) -> Option<Review> {
+    let refs = refs(cell);
+    let mut verdict = cell.to_string();
+    for r in &refs {
+        verdict = verdict.replace(r.whole, "");
+    }
+    let (rating, score, best) = rating(&verdict);
+    let citation = refs
+        .iter()
+        .find_map(|r| match r.content {
+            Some(content) => Some(content.to_string()),
+            None => citations.get(r.name?).cloned(),
+        })
+        .map(|content| cite(&content))
+        .unwrap_or_default();
+    if rating.is_none() && citation.url.is_none() {
+        return None;
+    }
+    Some(Review {
+        publication,
+        // A review cited from a printed magazine has no address of its own.
+        url: citation.url.unwrap_or_else(|| article.to_string()),
+        rating,
+        score,
+        best,
+        author: citation.author,
+        published_at: citation.date,
+        ..Review::default()
+    })
+}
+
+/// A verdict as printed, and as a number out of another where it is one.
+fn rating(cell: &str) -> (Option<String>, Option<f64>, Option<f64>) {
+    let stars = templates(cell).find(|t| matches!(t.name.as_str(), "rating" | "stars"));
+    let printed = match &stars {
+        Some(t) => {
+            let score = t.get("1").unwrap_or_default().trim();
+            let best = t.get("2").map_or("5", str::trim);
+            format!("{score}/{best}")
+        }
+        None => text(cell),
+    };
+    if printed.is_empty() {
+        return (None, None, None);
+    }
+    let number = |s: &str| s.trim().parse::<f64>().ok().filter(|n| n.is_finite());
+    let (score, best) = if let Some((score, best)) = printed.split_once('/') {
+        // Words can follow: `4/5 stars`.
+        let best = best.trim_start();
+        let end = best.find(|c: char| !c.is_ascii_digit() && c != '.');
+        // Without its maximum a score cannot be read.
+        match number(&best[..end.unwrap_or(best.len())]) {
+            Some(best) => (number(score), Some(best)),
+            None => (None, None),
+        }
+    } else if let Some(percent) = printed.strip_suffix('%') {
+        (number(percent), Some(100.0))
+    } else {
+        (number(&printed), None)
+    };
+    match (score, best) {
+        (Some(score), Some(best)) if best > 0.0 && (0.0..=best).contains(&score) => {
+            (Some(printed), Some(score), Some(best))
+        }
+        (Some(score), None) => (Some(printed), Some(score), None),
+        // Stars that are not numbers are a mistake, not a verdict.
+        _ if stars.is_some() => (None, None, None),
+        _ => (Some(printed), None, None),
+    }
+}
+
+#[derive(Default)]
+struct Citation {
+    url: Option<String>,
+    author: Option<String>,
+    date: Option<String>,
+}
+
+fn cite(content: &str) -> Citation {
+    let template = templates(content).find(|t| t.name.starts_with("cit"));
+    let Some(t) = template else {
+        let url = content.find("http").map(|at| {
+            let end = content[at..]
+                .find(|c: char| c.is_whitespace() || matches!(c, ']' | '|' | '}' | '<'))
+                .map_or(content.len(), |len| at + len);
+            content[at..end].to_string()
+        });
+        return Citation {
+            url: url.and_then(address),
+            ..Citation::default()
+        };
+    };
+    let field = |names: &[&str]| {
+        names
+            .iter()
+            .find_map(|name| t.get(name).map(text).filter(|v| !v.is_empty()))
+    };
+    // Unless the original is said to be live it is dead, or somebody else's.
+    let live = field(&["url-status"]).is_some_and(|s| s == "live");
+    let archived = field(&["archive-url", "archiveurl"]).filter(|_| !live);
+    let author = field(&["last", "last1"]).map(|last| match field(&["first", "first1"]) {
+        Some(first) => format!("{first} {last}"),
+        None => last,
+    });
+    Citation {
+        url: archived.or_else(|| field(&["url"])).and_then(address),
+        author: author.or_else(|| field(&["author", "author1"])),
+        date: field(&["date", "year"]).and_then(|d| date(&d)),
+    }
+}
+
+fn address(url: String) -> Option<String> {
+    (url.starts_with("https://") || url.starts_with("http://")).then_some(url)
+}
+
+/// A date as precisely as it was written.
+fn date(written: &str) -> Option<String> {
+    for format in ["%d %B %Y", "%B %d, %Y", "%Y-%m-%d", "%d %b %Y", "%b %d, %Y"] {
+        if let Ok(date) = strtime::parse(format, written).and_then(|t| t.to_date()) {
+            return Some(date.to_string());
+        }
+    }
+    for format in ["%B %Y", "%b %Y"] {
+        if let Ok(t) = strtime::parse(format, written)
+            && let (Some(year), Some(month)) = (t.year(), t.month())
+        {
+            return Some(format!("{year:04}-{month:02}"));
+        }
+    }
+    (written.len() == 4 && written.bytes().all(|b| b.is_ascii_digit())).then(|| written.to_string())
+}
+
+struct Template {
+    /// In lower case.
+    name: String,
+    /// In lower case, or a position from 1 where unnamed.
+    fields: Vec<(String, String)>,
+}
+
+impl Template {
+    fn get(&self, key: &str) -> Option<&str> {
+        self.fields
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Every template in `source`, those inside others included.
+fn templates(source: &str) -> impl Iterator<Item = Template> {
+    source.match_indices("{{").filter_map(|(at, _)| {
+        let inner = &source[at + 2..];
+        // A name is short; most templates are passed over without being read.
+        let name = inner.split(['|', '}', '\n', '{']).next()?.trim();
+        let body = &inner[..closing(inner)?];
+        let mut fields = Vec::new();
+        let mut position = 0;
+        for part in split(body).into_iter().skip(1) {
+            match part.split_once('=') {
+                Some((key, value)) if !key.contains(['{', '[', '<']) => {
+                    fields.push((key.trim().to_lowercase(), value.trim().to_string()));
+                }
+                _ => {
+                    position += 1;
+                    fields.push((position.to_string(), part.trim().to_string()));
+                }
+            }
+        }
+        Some(Template {
+            name: name.to_lowercase().replace('_', " "),
+            fields,
+        })
+    })
+}
+
+/// Where the braces opened just before `inner` close.
+fn closing(inner: &str) -> Option<usize> {
+    let bytes = inner.as_bytes();
+    let (mut depth, mut i) = (1, 0);
+    while i + 1 < bytes.len() {
+        match &bytes[i..i + 2] {
+            b"{{" => {
+                depth += 1;
+                i += 2;
+            }
+            b"}}" => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Splits a template at its own `|`s, not those of links and templates in it.
+fn split(body: &str) -> Vec<&str> {
+    let bytes = body.as_bytes();
+    let (mut parts, mut start, mut depth, mut i) = (Vec::new(), 0, 0usize, 0);
+    while i < bytes.len() {
+        match bytes.get(i..i + 2) {
+            Some(b"{{" | b"[[") => {
+                depth += 1;
+                i += 2;
+                continue;
+            }
+            Some(b"}}" | b"]]") => {
+                depth = depth.saturating_sub(1);
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        if bytes[i] == b'|' && depth == 0 {
+            parts.push(&body[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    parts.push(&body[start..]);
+    parts
+}
+
+struct Ref<'a> {
+    whole: &'a str,
+    name: Option<&'a str>,
+    /// `None` for `<ref name="x"/>`, which points at a definition elsewhere.
+    content: Option<&'a str>,
+}
+
+fn refs(source: &str) -> Vec<Ref<'_>> {
+    let mut refs = Vec::new();
+    let mut from = 0;
+    while let Some(at) = source[from..].find("<ref").map(|i| from + i) {
+        let Some(tag_end) = source[at..].find('>').map(|i| at + i) else {
+            break;
+        };
+        let attributes = &source[at + 4..tag_end];
+        // `<references>` is another tag.
+        if !attributes.is_empty() && !attributes.starts_with([' ', '/', '\n']) {
+            from = tag_end;
+            continue;
+        }
+        let name = attributes.split_once("name").and_then(|(_, rest)| {
+            let rest = rest.trim_start().strip_prefix('=')?.trim_start();
+            match rest.chars().next()? {
+                quote @ ('"' | '\'') => rest[1..].split(quote).next(),
+                _ => rest.split([' ', '/']).next(),
+            }
+        });
+        let (end, content) = if attributes.ends_with('/') {
+            (tag_end + 1, None)
+        } else {
+            let Some(close) = source[tag_end..].find("</ref>").map(|i| tag_end + i) else {
+                break;
+            };
+            (close + "</ref>".len(), Some(&source[tag_end + 1..close]))
+        };
+        refs.push(Ref {
+            whole: &source[at..end],
+            name: name.map(str::trim),
+            content,
+        });
+        from = end;
+    }
+    refs
+}
+
+/// The citations defined in an article, by name.
+fn citations(source: &str) -> HashMap<String, String> {
+    refs(source)
+        .into_iter()
+        .filter_map(|r| Some((r.name?.to_string(), r.content?.to_string())))
+        .collect()
+}
+
+/// Wiki markup as the text it shows; templates show nothing.
+fn text(markup: &str) -> String {
+    let mut out = String::with_capacity(markup.len());
+    let mut rest = markup;
+    while let Some(at) = rest.find("{{") {
+        out.push_str(&rest[..at]);
+        let inner = &rest[at + 2..];
+        rest = closing(inner).map_or("", |end| &inner[end + 2..]);
+    }
+    out.push_str(rest);
+
+    let mut shown = String::with_capacity(out.len());
+    let mut rest = out.as_str();
+    while let Some(at) = rest.find("[[") {
+        shown.push_str(&rest[..at]);
+        let inner = &rest[at + 2..];
+        let end = inner.find("]]").unwrap_or(inner.len());
+        let link = &inner[..end];
+        shown.push_str(link.rsplit('|').next().unwrap_or(link));
+        rest = inner.get(end + 2..).unwrap_or("");
+    }
+    shown.push_str(rest);
+    super::plain(&shown.replace("'''", "").replace("''", ""))
+}
+
+fn without(source: &str, open: &str, close: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(at) = rest.find(open) {
+        out.push_str(&rest[..at]);
+        rest = rest[at..]
+            .find(close)
+            .map_or("", |end| &rest[at + end + close.len()..]);
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ARTICLE: &str = "https://en.wikipedia.org/wiki/OK_Computer";
+    const SOURCE: &str = include_str!("../fixtures/ok_computer.wiki");
+
+    fn from<'a>(reviews: &'a [Review], publication: &str) -> &'a Review {
+        reviews
+            .iter()
+            .find(|r| r.publication == publication)
+            .unwrap_or_else(|| panic!("no review from {publication}"))
+    }
+
+    #[test]
+    fn every_row_of_both_tables_is_read() {
+        let reviews = reviews(SOURCE, ARTICLE);
+        assert_eq!(reviews.len(), 20);
+        let tribune = from(&reviews, "Chicago Tribune");
+        assert_eq!(tribune.rating.as_deref(), Some("3.5/4"));
+        assert_eq!((tribune.score, tribune.best), (Some(3.5), Some(4.0)));
+        assert_eq!(from(&reviews, "Pitchfork").score, Some(10.0));
+    }
+
+    #[test]
+    fn a_letter_grade_is_kept_as_printed() {
+        let reviews = reviews(SOURCE, ARTICLE);
+        let weekly = from(&reviews, "Entertainment Weekly");
+        assert_eq!(weekly.rating.as_deref(), Some("B+"));
+        assert_eq!((weekly.score, weekly.best), (None, None));
+    }
+
+    #[test]
+    fn a_citation_gives_the_critic_the_date_and_an_address_that_works() {
+        let reviews = reviews(SOURCE, ARTICLE);
+        let blender = from(&reviews, "Blender");
+        assert_eq!(blender.author.as_deref(), Some("James Slaughter"));
+        // Its own address is marked dead, so the archive's is given.
+        assert!(blender.url.starts_with("https://web.archive.org/"));
+        let nme = from(&reviews, "NME");
+        assert_eq!(nme.author.as_deref(), Some("James Oldham"));
+        assert_eq!(nme.published_at.as_deref(), Some("1997-06-14"));
+    }
+
+    #[test]
+    fn a_review_without_an_address_points_at_the_article() {
+        let reviews = reviews(SOURCE, ARTICLE);
+        assert_eq!(from(&reviews, "The Rolling Stone Album Guide").url, ARTICLE);
+    }
+
+    #[test]
+    fn aggregators_have_parameters_of_their_own() {
+        let source = "{{Music ratings\n| MC = 84/100<ref>{{cite web|url=https://www.metacritic.com/x}}</ref>\n| ADM = 7.9\n}}";
+        let reviews = reviews(source, ARTICLE);
+        assert_eq!(from(&reviews, "Metacritic").score, Some(84.0));
+        let any = from(&reviews, "AnyDecentMusic?");
+        assert_eq!((any.score, any.best), (Some(7.9), Some(10.0)));
+    }
+
+    #[test]
+    fn dates_keep_the_precision_they_were_written_with() {
+        assert_eq!(date("14 June 1997").as_deref(), Some("1997-06-14"));
+        assert_eq!(date("June 14, 1997").as_deref(), Some("1997-06-14"));
+        assert_eq!(date("January 2019").as_deref(), Some("2019-01"));
+        assert_eq!(date("1998").as_deref(), Some("1998"));
+        assert_eq!(date("Winter 1998"), None);
+    }
+
+    #[test]
+    fn unfinished_markup_is_survived() {
+        for source in [
+            "{{Album ratings",
+            "{{Album ratings|rev1=[[Q|rev1score={{Rating|",
+            "{{Album ratings|rev1=Q|rev1score=5/5<ref name=}}",
+            "{{Album ratings|rev1=Q|rev1score=5/5<ref>é",
+            "{",
+            "<ref",
+            "é{{é|é}}é",
+        ] {
+            reviews(source, ARTICLE);
+        }
+    }
+
+    #[test]
+    fn words_after_a_maximum_do_not_hide_it() {
+        let read = |cell| {
+            let (_, score, best) = rating(cell);
+            (score, best)
+        };
+        assert_eq!(read("4/5 stars"), (Some(4.0), Some(5.0)));
+        assert_eq!(read("8.5/10"), (Some(8.5), Some(10.0)));
+        assert_eq!(read("4/five"), (None, None));
+    }
+
+    #[test]
+    fn an_archived_copy_is_linked_unless_the_original_is_live() {
+        let url = |status: &str| {
+            cite(&format!(
+                "{{{{cite web|url=https://zine.example/r|archive-url=https://web.archive.org/r{status}}}}}"
+            ))
+            .url
+        };
+        for status in ["", "|url-status=dead", "|url-status=usurped"] {
+            assert_eq!(url(status).as_deref(), Some("https://web.archive.org/r"));
+        }
+        let live = url("|url-status=live");
+        assert_eq!(live.as_deref(), Some("https://zine.example/r"));
+    }
+
+    #[test]
+    fn a_score_past_its_maximum_is_only_text() {
+        let (printed, score, best) = rating("11/10");
+        assert_eq!(printed.as_deref(), Some("11/10"));
+        assert_eq!((score, best), (None, None));
+    }
+}

@@ -1,0 +1,461 @@
+//! Answers lookups from the store, and queues whatever is missing or old.
+//!
+//! A lookup never waits for a source unless it asked to. What is known is
+//! returned at once with a status; expired data is served while its
+//! replacement is fetched.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv6Addr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+use crate::model::{Candidate, Found, Kind, Query, Similar, fold};
+use crate::net;
+use crate::sources::{Source, musicbrainz};
+use crate::store::{self, BACKGROUND, Db, Entity, INTERACTIVE, Limits, Outcome, RESOLVE, Work};
+
+/// A request for more than this many things is a library being synced, and
+/// gives way to somebody looking at a page.
+const PAGE: usize = 8;
+/// How soon to suggest asking again, whatever the queue.
+const SOONEST: Duration = Duration::from_secs(1);
+const LATEST: Duration = Duration::from_secs(60);
+/// Between reads while waiting, since a busy queue changes many times a second.
+const SETTLE: Duration = Duration::from_millis(100);
+/// How often being asked for is written down.
+const TOUCH_EVERY: i64 = 24 * 60 * 60 * 1000;
+
+/// Things not seen before that one caller may add at once, and in an hour. A
+/// large library fits in one or two, and MusicBrainz answers 3,600 an hour.
+const ALLOWANCE: f64 = 5000.0;
+const HOUR: f64 = 3600.0;
+/// Allowances kept. Past it, whoever has used least of theirs is forgotten.
+const MAX_CALLERS: usize = 10_000;
+
+pub fn now() -> i64 {
+    jiff::Timestamp::now().as_millisecond()
+}
+
+/// What a caller wants, once its words have been checked.
+#[derive(Debug, Clone)]
+pub enum Ask {
+    Entity {
+        kind: Kind,
+        mbid: String,
+    },
+    Words(Query),
+    /// Neither an id nor enough of a name to search for.
+    Nothing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, async_graphql::Enum)]
+pub enum LookupStatus {
+    /// Every source has answered.
+    Ready,
+    /// Some have, and the rest are being asked.
+    Partial,
+    /// Nothing is known yet. Ask again after `retryAfterMs`.
+    Pending,
+    /// The name belongs, or may belong, to more than one. `candidates` lists
+    /// those found, and is empty where there were too many to look through.
+    Ambiguous,
+    NotFound,
+}
+
+#[derive(Debug)]
+pub struct Answer {
+    pub status: LookupStatus,
+    pub retry_after: Option<Duration>,
+    pub found: Option<Known>,
+    pub candidates: Vec<Candidate>,
+    /// When the first part of this expires; `None` while it is incomplete.
+    pub expires_at: Option<i64>,
+}
+
+/// Everything known about one thing, from every source.
+#[derive(Debug)]
+pub struct Known {
+    pub mbid: String,
+    pub name: String,
+    pub all: Found,
+}
+
+/// Who is asking, as far as fairness needs to know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Caller(IpAddr);
+
+impl Caller {
+    pub fn new(address: IpAddr) -> Self {
+        Self(match address.to_canonical() {
+            // One household is often given a whole /56.
+            IpAddr::V6(v6) => {
+                let [a, b, c, d, ..] = v6.segments();
+                IpAddr::V6(Ipv6Addr::new(a, b, c, d & 0xff00, 0, 0, 0, 0))
+            }
+            v4 => v4,
+        })
+    }
+
+    pub fn local() -> Self {
+        Self(IpAddr::V6(Ipv6Addr::LOCALHOST))
+    }
+}
+
+pub struct Service {
+    pub db: Db,
+    pub sources: Arc<[Arc<dyn Source>]>,
+    pub limits: Limits,
+    /// Fires whenever something is queued or answered.
+    pub changes: watch::Sender<()>,
+    callers: Mutex<HashMap<Caller, Allowance>>,
+}
+
+struct Allowance {
+    left: f64,
+    at: Instant,
+}
+
+/// What the store holds for one ask.
+enum Held {
+    Entity(Option<Entity>),
+    Ref(Option<store::Ref>, Option<Entity>),
+    Nothing,
+}
+
+impl Service {
+    pub fn new(db: Db, sources: Vec<Arc<dyn Source>>, limits: Limits) -> Arc<Self> {
+        Arc::new(Self {
+            db,
+            sources: sources.into(),
+            limits,
+            changes: watch::Sender::new(()),
+            callers: Mutex::default(),
+        })
+    }
+
+    pub fn changed(&self) {
+        self.changes.send_replace(());
+    }
+
+    /// Answers every ask, in order, waiting up to `wait` for the sources.
+    pub async fn lookup(
+        &self,
+        asks: Vec<Ask>,
+        caller: Caller,
+        wait: Duration,
+    ) -> anyhow::Result<Vec<Answer>> {
+        let asks: Arc<[Ask]> = asks.into();
+        let priority = if asks.len() > PAGE {
+            BACKGROUND
+        } else {
+            INTERACTIVE
+        };
+        let deadline = Instant::now() + wait;
+        let mut changes = self.changes.subscribe();
+        loop {
+            changes.mark_unchanged();
+            let at = now();
+            let reading = asks.clone();
+            let held = self
+                .db
+                .run(move |c| {
+                    // One snapshot, so an entity and its queue agree.
+                    let tx = c.transaction()?;
+                    reading.iter().map(|ask| read(&tx, ask)).collect()
+                })
+                .await?;
+
+            let mut work: Vec<Work> = asks
+                .iter()
+                .zip::<&Vec<Held>>(&held)
+                .flat_map(|(ask, held)| self.wanting(ask, held, priority, at))
+                .collect();
+            self.allow(caller, &mut work);
+            if !work.is_empty() {
+                let (sources, limits) = (self.sources.clone(), self.limits);
+                self.db
+                    .run(move |c| {
+                        let tx = store::write(c)?;
+                        store::queue(&tx, &work, &sources, priority, limits, at)?;
+                        tx.commit()
+                    })
+                    .await?;
+                self.changed();
+            }
+
+            let unfinished = held.iter().any(|h| self.unfinished(h, at));
+            if !unfinished || Instant::now() + SETTLE >= deadline {
+                let depths = if unfinished {
+                    self.db.run(move |c| store::depths(c, priority)).await?
+                } else {
+                    Vec::new()
+                };
+                return Ok(held
+                    .into_iter()
+                    .map(|h| self.answer(h, &depths, at))
+                    .collect());
+            }
+            tokio::time::sleep(SETTLE).await;
+            // Whatever it says, what is known by the deadline is the answer.
+            let _ = tokio::time::timeout_at(deadline - SETTLE, changes.changed()).await;
+        }
+    }
+
+    fn applicable(&self, kind: Kind) -> impl Iterator<Item = &Arc<dyn Source>> {
+        self.sources
+            .iter()
+            .filter(move |s| s.kinds().contains(&kind))
+    }
+
+    /// What has to be queued before this ask can be answered in full.
+    fn wanting(&self, ask: &Ask, held: &Held, priority: i64, at: i64) -> Vec<Work> {
+        let mut work = Vec::new();
+        let (kind, entity) = match (ask, held) {
+            (Ask::Entity { kind, mbid }, Held::Entity(None)) => {
+                return vec![Work::NewEntity {
+                    kind: *kind,
+                    mbid: mbid.clone(),
+                }];
+            }
+            (Ask::Words(query), Held::Ref(None, _)) => return vec![Work::NewRef(query.clone())],
+            (Ask::Entity { kind, .. }, Held::Entity(Some(entity))) => (*kind, Some(entity)),
+            (Ask::Words(query), Held::Ref(Some(r), entity)) => {
+                let urgency = match r.outcome {
+                    None | Some(Outcome::Failed) => priority,
+                    Some(_) => BACKGROUND,
+                };
+                if r.expires_at <= at && r.job.is_none_or(|queued| queued > urgency) {
+                    work.push(Work::Fetch {
+                        source: RESOLVE,
+                        target: r.id,
+                        priority: urgency,
+                    });
+                }
+                if r.asked_at + TOUCH_EVERY < at {
+                    work.push(Work::TouchRef(r.id));
+                }
+                (query.kind(), entity.as_ref())
+            }
+            _ => return work,
+        };
+        let Some(entity) = entity else {
+            return work;
+        };
+        if entity.asked_at + TOUCH_EVERY < at {
+            work.push(Work::TouchEntity(entity.id));
+        }
+        for source in self.applicable(kind) {
+            let fact = entity.facts.iter().find(|f| f.source == source.name());
+            let urgency = match fact {
+                None => priority,
+                Some(fact) if fact.expires_at > at => continue,
+                Some(fact) if fact.outcome == Outcome::Failed => priority,
+                // It has an answer to be going on with.
+                Some(_) => BACKGROUND,
+            };
+            let queued = entity.jobs.iter().find(|(name, _)| name == source.name());
+            if queued.is_none_or(|(_, queued)| *queued > urgency) {
+                work.push(Work::Fetch {
+                    source: source.name(),
+                    target: entity.id,
+                    priority: urgency,
+                });
+            }
+        }
+        work
+    }
+
+    /// Drops whatever would take a caller past its allowance of new things.
+    /// They are answered as pending, and queued when asked for again later.
+    fn allow(&self, caller: Caller, work: &mut Vec<Work>) {
+        let is_new = |w: &Work| matches!(w, Work::NewEntity { .. } | Work::NewRef(_));
+        if !work.iter().any(is_new) {
+            return;
+        }
+        let at = Instant::now();
+        let mut callers = self.callers.lock();
+        if callers.len() >= MAX_CALLERS && !callers.contains_key(&caller) {
+            // Whoever has been away an hour has a full allowance again anyway.
+            callers.retain(|_, a| at.duration_since(a.at).as_secs_f64() < HOUR);
+            let fullest = callers
+                .iter()
+                .max_by(|(_, a), (_, b)| a.left.total_cmp(&b.left));
+            if callers.len() >= MAX_CALLERS
+                && let Some(fullest) = fullest.map(|(caller, _)| *caller)
+            {
+                callers.remove(&fullest);
+            }
+        }
+        let allowance = callers.entry(caller).or_insert(Allowance {
+            left: ALLOWANCE,
+            at,
+        });
+        let earned = at.duration_since(allowance.at).as_secs_f64() * ALLOWANCE / HOUR;
+        allowance.left = (allowance.left + earned).min(ALLOWANCE);
+        allowance.at = at;
+        work.retain(|w| {
+            if !is_new(w) {
+                return true;
+            }
+            let allowed = allowance.left >= 1.0;
+            if allowed {
+                allowance.left -= 1.0;
+            }
+            allowed
+        });
+    }
+
+    /// Sources that have yet to answer about an entity for the first time.
+    fn outstanding<'a>(&'a self, entity: &'a Entity) -> impl Iterator<Item = &'a Arc<dyn Source>> {
+        self.applicable(entity.kind)
+            .filter(|source| !entity.facts.iter().any(|f| f.source == source.name()))
+    }
+
+    fn unfinished(&self, held: &Held, at: i64) -> bool {
+        match held {
+            Held::Nothing => false,
+            Held::Entity(None) | Held::Ref(None, _) => true,
+            Held::Entity(Some(entity)) | Held::Ref(_, Some(entity)) => {
+                self.outstanding(entity).next().is_some()
+            }
+            Held::Ref(Some(r), None) => match r.outcome {
+                None => true,
+                Some(Outcome::Failed) => r.job.is_some() || r.expires_at <= at,
+                Some(_) => false,
+            },
+        }
+    }
+
+    fn answer(&self, held: Held, depths: &[(String, u32)], at: i64) -> Answer {
+        let depth = |source: &str| {
+            depths
+                .iter()
+                .find(|(name, _)| name == source)
+                .map_or(0, |(_, depth)| *depth)
+        };
+        let plain = |status, retry_after| Answer {
+            status,
+            retry_after,
+            found: None,
+            candidates: Vec::new(),
+            expires_at: None,
+        };
+        let resolving = || {
+            let queue = net::interval(musicbrainz::HOST) * (depth(RESOLVE) + 1);
+            plain(LookupStatus::Pending, Some(queue.clamp(SOONEST, LATEST)))
+        };
+        match held {
+            Held::Nothing => plain(LookupStatus::NotFound, None),
+            Held::Entity(None) | Held::Ref(None, _) => resolving(),
+            Held::Ref(Some(r), None) => match r.outcome {
+                Some(Outcome::Ambiguous) => Answer {
+                    candidates: r.candidates,
+                    expires_at: Some(r.expires_at),
+                    ..plain(LookupStatus::Ambiguous, None)
+                },
+                Some(Outcome::Missing) => Answer {
+                    expires_at: Some(r.expires_at),
+                    ..plain(LookupStatus::NotFound, None)
+                },
+                Some(Outcome::Failed) if r.job.is_none() && r.expires_at > at => {
+                    plain(LookupStatus::Pending, Some(LATEST))
+                }
+                Some(Outcome::Found | Outcome::Failed) | None => resolving(),
+            },
+            Held::Entity(Some(entity)) | Held::Ref(_, Some(entity)) => {
+                // The soonest any of them could have something to add.
+                let retry_after = self
+                    .outstanding(&entity)
+                    .map(|source| {
+                        let rounds = depth(source.name()) / source.batch() as u32 + 1;
+                        net::interval(source.host()) * rounds
+                    })
+                    .min()
+                    .map(|soonest| soonest.clamp(SOONEST, LATEST));
+                let expires_at = entity.facts.iter().map(|f| f.expires_at).min();
+                let failed = entity.facts.iter().any(|f| f.outcome == Outcome::Failed);
+                let found = self.merge(entity);
+                match (&found, retry_after) {
+                    (Some(_), None) if expires_at.is_some() => Answer {
+                        found,
+                        // Stale data is on its way to being replaced.
+                        expires_at: expires_at.map(|e| e.max(at)),
+                        ..plain(LookupStatus::Ready, None)
+                    },
+                    (Some(_), _) => Answer {
+                        found,
+                        ..plain(LookupStatus::Partial, retry_after.or(Some(SOONEST)))
+                    },
+                    // Nothing has named it, but not everything could be asked.
+                    (None, None) if failed => plain(LookupStatus::Pending, Some(LATEST)),
+                    (None, None) if expires_at.is_some() => Answer {
+                        expires_at,
+                        ..plain(LookupStatus::NotFound, None)
+                    },
+                    (None, _) => plain(LookupStatus::Pending, retry_after.or(Some(SOONEST))),
+                }
+            }
+        }
+    }
+
+    /// Every source's answer as one, in the registry's order. `None` until
+    /// something has given it a name.
+    fn merge(&self, mut entity: Entity) -> Option<Known> {
+        let mut all = Found::default();
+        for source in self.sources.iter() {
+            let Some(fact) = entity.facts.iter_mut().find(|f| f.source == source.name()) else {
+                continue;
+            };
+            let Some(found) = fact.found.take() else {
+                continue;
+            };
+            all.name = all.name.or(found.name);
+            all.disambiguation = all.disambiguation.or(found.disambiguation);
+            all.genres.extend(found.genres);
+            all.texts.extend(found.texts);
+            all.images.extend(found.images);
+            all.reviews.extend(found.reviews);
+            all.controversies.extend(found.controversies);
+            all.links.extend(found.links);
+            for artist in found.similar {
+                let known = |held: &Similar| {
+                    fold(&held.name) == fold(&artist.name)
+                        && (held.mbid.is_none()
+                            || artist.mbid.is_none()
+                            || held.mbid == artist.mbid)
+                };
+                if !all.similar.iter().any(known) {
+                    all.similar.push(artist);
+                }
+            }
+        }
+        let name = all.name.take().or(entity.name)?;
+        Some(Known {
+            mbid: entity.mbid,
+            name,
+            all,
+        })
+    }
+}
+
+fn read(conn: &rusqlite::Connection, ask: &Ask) -> rusqlite::Result<Held> {
+    Ok(match ask {
+        Ask::Nothing => Held::Nothing,
+        Ask::Entity { kind, mbid } => Held::Entity(store::entity(conn, *kind, mbid)?),
+        Ask::Words(query) => {
+            let r = store::reference(conn, &query.key())?;
+            let entity = match r.as_ref().and_then(|r| r.entity_id) {
+                Some(id) => store::entity_by_id(conn, id)?,
+                None => None,
+            };
+            Held::Ref(r, entity)
+        }
+    })
+}
+
+#[cfg(test)]
+pub mod tests;

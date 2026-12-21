@@ -1,0 +1,285 @@
+//! The GraphQL schema: two queries, for many artists or many albums at once.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_graphql::{
+    Context, EmptyMutation, EmptySubscription, ID, InputObject, Object, Request, Result, Schema,
+    SimpleObject,
+};
+use parking_lot::Mutex;
+
+use crate::lookup::{Answer, Ask, Caller, Known, LookupStatus, Service};
+use crate::model::{
+    Candidate, Controversy, Image, Kind, Link, Query as Words, Review, Similar, Text, mbid,
+};
+
+pub type MusicSchema = Schema<Query, EmptyMutation, EmptySubscription>;
+
+/// The most one query may look up.
+const MAX_REFS: usize = 100;
+/// The longest a query may wait for the sources, well inside the server's own
+/// request timeout.
+const MAX_WAIT: Duration = Duration::from_secs(10);
+/// In characters. The longest album titles come to about 450, and a longer
+/// search would not fit in an address.
+const MAX_NAME: usize = 500;
+/// Introspection by the usual tools nests 13 deep; a lookup nests 5.
+const MAX_DEPTH: usize = 15;
+/// Each ref costs one, and each field one, so this is several full queries.
+const MAX_COMPLEXITY: usize = 1000;
+
+pub fn schema(service: Arc<Service>) -> MusicSchema {
+    Schema::build(Query, EmptyMutation, EmptySubscription)
+        .data(service)
+        .limit_depth(MAX_DEPTH)
+        .limit_complexity(MAX_COMPLEXITY)
+        .finish()
+}
+
+/// How long a whole response stays true: until the first part of it expires,
+/// or not at all if anything in it was unfinished.
+#[derive(Clone, Default)]
+pub struct Freshness(Arc<Mutex<Option<Expiry>>>);
+
+#[derive(Clone, Copy)]
+enum Expiry {
+    At(i64),
+    Unfinished,
+}
+
+impl Freshness {
+    fn note(&self, expires_at: Option<i64>) {
+        let mut held = self.0.lock();
+        *held = Some(match (*held, expires_at) {
+            (Some(Expiry::Unfinished), _) | (_, None) => Expiry::Unfinished,
+            (Some(Expiry::At(held)), Some(at)) => Expiry::At(held.min(at)),
+            (None, Some(at)) => Expiry::At(at),
+        });
+    }
+
+    /// `None` when the response must not be reused.
+    pub fn expires_at(&self) -> Option<i64> {
+        match *self.0.lock() {
+            Some(Expiry::At(at)) => Some(at),
+            _ => None,
+        }
+    }
+}
+
+/// Every request carries these, whichever way it came in.
+pub fn prepare(request: Request, caller: Caller) -> (Request, Freshness) {
+    let freshness = Freshness::default();
+    (request.data(caller).data(freshness.clone()), freshness)
+}
+
+/// An artist, by MusicBrainz id or by name. The id wins where both are given.
+#[derive(InputObject)]
+struct ArtistRef {
+    mbid: Option<ID>,
+    name: Option<String>,
+}
+
+/// An album, by the most exact thing known: its release group's id, a
+/// release's, or its artist and title.
+#[derive(InputObject)]
+struct AlbumRef {
+    release_group_mbid: Option<ID>,
+    release_mbid: Option<ID>,
+    artist: Option<String>,
+    title: Option<String>,
+}
+
+#[derive(SimpleObject)]
+struct ArtistLookup {
+    status: LookupStatus,
+    /// When to ask again, while anything is still being fetched.
+    retry_after_ms: Option<i32>,
+    artist: Option<Artist>,
+    /// Who the name might mean, when it is ambiguous. Ask again by `mbid`.
+    candidates: Vec<Candidate>,
+}
+
+#[derive(SimpleObject)]
+struct AlbumLookup {
+    status: LookupStatus,
+    /// When to ask again, while anything is still being fetched.
+    retry_after_ms: Option<i32>,
+    album: Option<Album>,
+    /// What the title might mean, when it is ambiguous. Ask again by `releaseGroupMbid`.
+    candidates: Vec<Candidate>,
+}
+
+#[derive(SimpleObject)]
+struct Artist {
+    mbid: ID,
+    name: String,
+    /// MusicBrainz's note telling apart artists of one name.
+    disambiguation: Option<String>,
+    /// Most agreed on first.
+    genres: Vec<String>,
+    biographies: Vec<Text>,
+    images: Vec<Image>,
+    similar: Vec<Similar>,
+    /// As others have reported them, each with its source.
+    controversies: Vec<Controversy>,
+    /// The artist elsewhere, as MusicBrainz lists it.
+    links: Vec<Link>,
+}
+
+#[derive(SimpleObject)]
+struct Album {
+    release_group_mbid: ID,
+    title: String,
+    /// Most agreed on first.
+    genres: Vec<String>,
+    descriptions: Vec<Text>,
+    images: Vec<Image>,
+    reviews: Vec<Review>,
+    /// As others have reported them, each with its source.
+    controversies: Vec<Controversy>,
+    /// The album elsewhere, as MusicBrainz lists it.
+    links: Vec<Link>,
+}
+
+impl From<Known> for Artist {
+    fn from(known: Known) -> Self {
+        let all = known.all;
+        Self {
+            mbid: known.mbid.into(),
+            name: known.name,
+            disambiguation: all.disambiguation,
+            genres: all.genres,
+            biographies: all.texts,
+            images: all.images,
+            similar: all.similar,
+            controversies: all.controversies,
+            links: all.links,
+        }
+    }
+}
+
+impl From<Known> for Album {
+    fn from(known: Known) -> Self {
+        let all = known.all;
+        Self {
+            release_group_mbid: known.mbid.into(),
+            title: known.name,
+            genres: all.genres,
+            descriptions: all.texts,
+            images: all.images,
+            reviews: all.reviews,
+            controversies: all.controversies,
+            links: all.links,
+        }
+    }
+}
+
+pub struct Query;
+
+/// Music metadata from many sources, answered from one cache.
+#[Object]
+impl Query {
+    /// Artists, in the order of `refs` (at most 100). Returns what is known at
+    /// once; `waitMs`, up to 10000, waits that long for whatever is missing.
+    #[graphql(complexity = "refs.len() + child_complexity")]
+    async fn artists(
+        &self,
+        ctx: &Context<'_>,
+        refs: Vec<ArtistRef>,
+        #[graphql(default)] wait_ms: i32,
+    ) -> Result<Vec<ArtistLookup>> {
+        let asks = refs.into_iter().map(|r| {
+            if let Some(mbid) = valid(r.mbid) {
+                return Ok(Ask::Entity {
+                    kind: Kind::Artist,
+                    mbid,
+                });
+            }
+            let name = name(r.name)?;
+            Ok(name.map_or(Ask::Nothing, |name| Ask::Words(Words::Artist { name })))
+        });
+        let answers = lookup(ctx, asks.collect::<Result<_>>()?, wait_ms).await?;
+        Ok(answers
+            .into_iter()
+            .map(|a| ArtistLookup {
+                status: a.status,
+                retry_after_ms: a.retry_after.map(millis),
+                artist: a.found.map(Artist::from),
+                candidates: a.candidates,
+            })
+            .collect())
+    }
+
+    /// Albums, in the order of `refs` (at most 100). Returns what is known at
+    /// once; `waitMs`, up to 10000, waits that long for whatever is missing.
+    #[graphql(complexity = "refs.len() + child_complexity")]
+    async fn albums(
+        &self,
+        ctx: &Context<'_>,
+        refs: Vec<AlbumRef>,
+        #[graphql(default)] wait_ms: i32,
+    ) -> Result<Vec<AlbumLookup>> {
+        let asks = refs.into_iter().map(|r| {
+            if let Some(mbid) = valid(r.release_group_mbid) {
+                return Ok(Ask::Entity {
+                    kind: Kind::Album,
+                    mbid,
+                });
+            }
+            if let Some(mbid) = valid(r.release_mbid) {
+                return Ok(Ask::Words(Words::Release { mbid }));
+            }
+            Ok(match (name(r.artist)?, name(r.title)?) {
+                (Some(artist), Some(title)) => Ask::Words(Words::Album { artist, title }),
+                _ => Ask::Nothing,
+            })
+        });
+        let answers = lookup(ctx, asks.collect::<Result<_>>()?, wait_ms).await?;
+        Ok(answers
+            .into_iter()
+            .map(|a| AlbumLookup {
+                status: a.status,
+                retry_after_ms: a.retry_after.map(millis),
+                album: a.found.map(Album::from),
+                candidates: a.candidates,
+            })
+            .collect())
+    }
+}
+
+fn valid(id: Option<ID>) -> Option<String> {
+    mbid(&id?)
+}
+
+fn name(name: Option<String>) -> Result<Option<String>> {
+    let name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    if name.as_ref().is_some_and(|n| n.chars().count() > MAX_NAME) {
+        return Err(format!("a name may have at most {MAX_NAME} characters").into());
+    }
+    Ok(name)
+}
+
+fn millis(duration: Duration) -> i32 {
+    i32::try_from(duration.as_millis()).unwrap_or(i32::MAX)
+}
+
+async fn lookup(ctx: &Context<'_>, asks: Vec<Ask>, wait_ms: i32) -> Result<Vec<Answer>> {
+    if asks.len() > MAX_REFS {
+        return Err(format!("at most {MAX_REFS} refs in one query, not {}", asks.len()).into());
+    }
+    let wait = Duration::from_millis(u64::try_from(wait_ms).unwrap_or(0)).min(MAX_WAIT);
+    let service = ctx.data::<Arc<Service>>()?;
+    let answers = service
+        .lookup(asks, *ctx.data::<Caller>()?, wait)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = format!("{e:#}"), "lookup failed");
+            async_graphql::Error::new("the lookup failed; try again")
+        })?;
+    let freshness = ctx.data::<Freshness>()?;
+    for answer in &answers {
+        freshness.note(answer.expires_at);
+    }
+    Ok(answers)
+}

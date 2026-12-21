@@ -1,3 +1,100 @@
 # metamuse
 
-Music metadata from many sources, answered from one shared cache.
+Music metadata from many sources, answered from one shared cache: biographies, pictures, genres, review scores, similar artists, controversies and links, for artists and albums.
+
+A music player that wants this for a whole library would otherwise have to know a dozen APIs and the rate limit of each. metamuse asks them once, at the pace each allows, and answers from its cache, so a client can ask about ten thousand albums without counting requests.
+
+It is for personal, non-commercial use.
+
+## Running it
+
+```sh
+mise run dev                      # http://localhost:8080, database in ./metamuse.db
+cargo run --release -- serve      # the same, optimised
+cargo run --release -- stdio      # MCP over stdin and stdout
+cargo run --release -- schema     # print the GraphQL schema
+```
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `BIND_ADDR` | `127.0.0.1:8080` | Address `serve` listens on |
+| `BEHIND_PROXY` | `false` | Take each caller's address from the last `X-Forwarded-For`. Set it only behind a proxy that writes one |
+| `DATABASE_PATH` | `metamuse.db` | SQLite file holding the cache and the queue. One process at a time |
+| `MAX_ENTITIES` | `100000` | Artists and albums kept before those longest unasked for make way |
+| `RUST_LOG` | `metamuse=info,warn` | Log filter |
+
+`serve` answers GraphQL at `/graphql`, MCP at `/mcp`, and `ok` at `/healthz`.
+
+## Asking
+
+```graphql
+{
+  albums(refs: [{ artist: "Radiohead", title: "OK Computer" }], waitMs: 8000) {
+    status
+    retryAfterMs
+    album {
+      title
+      descriptions { text source url licence }
+      images { url thumbnailUrl kind source }
+      reviews { publication rating score best author url }
+    }
+  }
+}
+```
+
+A lookup returns what is known at once. `status` says how complete that is:
+
+| Status | Meaning |
+|---|---|
+| `READY` | Every source has answered, or could not be reached and will be tried again within hours |
+| `PARTIAL` | Some have. Ask again after `retryAfterMs` for the rest |
+| `PENDING` | Nothing yet. Ask again after `retryAfterMs` |
+| `AMBIGUOUS` | The name belongs, or may belong, to more than one; `candidates` lists up to ten, to be asked for by id, or none where there were too many to look through |
+| `NOT_FOUND` | No source knows it |
+
+`waitMs`, up to 10,000, holds the answer until it is complete or the time is up. Old data is served while its replacement is fetched. A request for up to 8 things goes ahead of larger ones, which are taken for a library being synced.
+
+A MusicBrainz id is the surest way to ask. A name must match exactly, apart from case, accents and punctuation, because text about the wrong artist is worse than none.
+
+Over GET, a complete answer carries an `ETag` and a `Cache-Control` that runs until the data in it expires, for a day at most. An incomplete one is `no-store`.
+
+## Sources
+
+| Source | Gives |
+|---|---|
+| MusicBrainz | Names, genres, links, and the search that turns a name into an id |
+| Wikidata | Which article, picture category and Deezer page belong to an id |
+| Wikipedia | Biographies and descriptions, controversy sections, and the scores in an album's table of reviews |
+| Wikimedia Commons | Photographs, with author and licence |
+| Cover Art Archive | Front covers |
+| TheAudioDB | Pictures, logos, banners and backgrounds |
+| ListenBrainz | Similar artists, with their ids |
+| Deezer | An artist's picture and related artists |
+| CritiqueBrainz | Reviews under Creative Commons licences, in full |
+
+Every text and picture names its source, and its licence where it has one. Pictures are linked to where they are kept.
+
+## How it is put together
+
+```
+migrations/      the database schema
+src/model.rs     what a source can say, in one shape for all of them
+src/sources/     one file for each source
+src/net.rs       the HTTP client, which paces each host
+src/store.rs     SQLite: entities, facts, and the queue
+src/worker.rs    one task for each source, working through its queue
+src/lookup.rs    answers from the store and queues what is missing
+src/api.rs       the GraphQL schema
+src/mcp.rs       the same schema as two MCP tools
+src/server.rs    HTTP
+```
+
+Adding a source is a file implementing `Source`, a line in `registry()` in `src/sources/mod.rs`, and its host's pace in `src/net.rs`. Entities already held are asked about the next time somebody looks them up.
+
+## Security
+
+Anybody who can reach it can use it, so everything a caller drives is bounded: 100 refs, depth and complexity for each query, 5,000 new lookups an hour for each caller, 128 requests in flight, and the number of artists and albums kept. The hosts it asks are those listed in `src/net.rs`, and archive.org where the Cover Art Archive redirects to it; nothing a caller sends chooses one.
+
+## Licence
+
+MIT, for the code. What it returns belongs to its sources, under the licences given with each item.

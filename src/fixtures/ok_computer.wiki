@@ -1,0 +1,153 @@
+{{Album ratings
+| title = Contemporaneous reviews
+ | rev1 = ''[[Chicago Tribune]]''
+ | rev1score = {{Rating|3.5|4}}<ref name="Tribreview"/>
+ | rev2 = ''[[Entertainment Weekly]]''
+ | rev2score = B+<ref name="ew"/>
+ | rev3 = ''[[The Guardian]]''
+ | rev3score = {{Rating|4|5}}<ref name="Guardian review"/>
+ | rev4 = ''[[Los Angeles Times]]''
+ | rev4score = {{Rating|3.5|4}}<ref name="LATimes review"/>
+ | rev5 = ''[[NME]]''
+ | rev5score = 10/10<ref name="nme review"/>
+ | rev6 = ''[[Pitchfork (website)|Pitchfork]]''
+ | rev6score = 10/10<ref name="pitchfork"/>
+ | rev7 = ''[[Q (magazine)|Q]]''
+ | rev7score = {{Rating|5|5}}<ref name="q review"/>
+ | rev8 = ''[[Rolling Stone]]''
+ | rev8score = {{Rating|4|5}}<ref name="RS review"/>
+ | rev9 = ''[[Select (magazine)|Select]]''
+ | rev9score = 5/5<ref name="Harris 92" />
+ | rev10 = ''[[Spin (magazine)|Spin]]''
+ | rev10score = 8/10<ref name="Spin review"/>
+}}
+
+{{Album ratings
+ | title = Retrospective reviews (after 1997)
+ | rev1 = [[AllMusic]]
+ | rev1Score = {{Rating|5|5}}<ref>{{cite web|url=https://www.allmusic.com/album/ok-computer-mw0000024289|title=OK Computer – Radiohead|website=[[AllMusic]]|access-date=8 July 2015|last=Erlewine|first=Stephen Thomas|author-link=Stephen Thomas Erlewine|archive-url=https://web.archive.org/web/20181121081725/https://www.allmusic.com/album/ok-computer-mw0000024289|archive-date=21 November 2018|url-status=live}}</ref>
+ | rev2 = ''[[The A.V. Club]]''
+ | rev2Score = A<ref name="AVClub retrospective"/>
+ | rev3 = ''[[Blender (magazine)|Blender]]''
+ | rev3Score = {{rating|5|5}}<ref>{{cite magazine|url=http://www.blender.com/guide/new/50809/ok-computer.html|title=Radiohead: OK Computer|magazine=[[Blender (magazine)|Blender]]|access-date=6 April 2020|last=Slaughter|first=James|archive-url=https://web.archive.org/web/20090927055342/http://www.blender.com/guide/new/50809/ok-computer.html|archive-date=27 September 2009|url-status=dead}}</ref>
+ | rev4 = ''[[Christgau's Consumer Guide]]''
+ | rev4Score = B−<ref>{{cite book|last=Christgau|first=Robert|year=2000|title=[[Christgau's Consumer Guide: Albums of the '90s]]|publisher=[[St. Martin's Griffin]]|isbn=0312245602|chapter=R|chapter-url=https://www.robertchristgau.com/get_chap.php?k=R&bk=90|access-date=11 June 2020|via=robertchristgau.com}}</ref>
+ | rev5 = ''[[Encyclopedia of Popular Music]]''
+ | rev5Score = {{Rating|5|5}}<ref>{{cite book|chapter=Radiohead|title=The Encyclopedia of Popular Music|title-link=Encyclopedia of Popular Music|publisher=[[Omnibus Press]]|edition=5th concise|year=2011|last=Larkin|first=Colin|author-link=Colin Larkin|isbn=978-0-85712-595-8}}</ref>
+ | rev6 = ''[[MusicHound]] Rock''
+ | rev6Score = 5/5<ref>{{cite book|editor-first=Gary|editor-last=Graff|editor-link=Gary Graff|title=[[MusicHound]] Rock: The Essential Album Guide|publisher=Schirmer Trade Books|year=1998|edition=2nd|isbn=0825672562|chapter=Radiohead}}</ref>
+ | rev7 = ''[[Q (magazine)|Q]]''
+ | rev7Score = {{rating|5|5}}<ref>{{cite magazine|title=Radiohead: OK Computer|magazine=[[Q (magazine)|Q]]|issue=393|date=January 2019|page=104}}</ref>
+ | rev8 = ''[[The Rolling Stone Album Guide]]''
+ | rev8Score = {{Rating|5|5}}{{Sfn|Sheffield|2004|p=671}}
+ | rev9 = ''[[Slant Magazine]]''
+ | rev9Score = {{Rating|4.5|5}}<ref name="Slant review"/>
+ | rev10 = ''[[Tom Hull – on the Web]]''
+ | rev10Score = B+<ref name="Hull">{{cite web|last=Hull|first=Tom|author-link=Tom Hull (critic)|date=15 April 2007|url=http://tomhull.com/ocston/notebook/0704.php|title=April 2007 Notebook|website=Tom Hull – on the Web|access-date=8 July 2020}}</ref>
+}}
+
+<ref name="AVClub retrospective">{{citation
+ |last        = Thompson
+ |first       = Stephen
+ |author-link  = Stephen Thompson (journalist)
+ |url         = https://www.avclub.com/radiohead-ok-computer-1798194046
+ |title       = Radiohead: OK Computer
+ |magazine    = [[The A.V. Club]]
+ |date        = 29 March 2002
+|archive-url  = https://web.archive.org/web/20110629182946/http://www.avclub.com/articles/radiohead-ok-computer,21296/
+ |archive-date = 29 June 2011
+|url-status     = live
+}}</ref>
+<ref name="Guardian review">
+{{citation
+ | last = Sullivan
+ | first = Caroline
+ | url = https://www.newspapers.com/article/the-guardian/144405943/
+ | title = Aching Heads
+ | newspaper = [[The Guardian]]
+ | date = 13 June 1997
+}}</ref>
+<ref name="Harris 92">{{cite journal|first=John|last=Harris|title=Ground control to Major Thom|journal=[[Select (magazine)|Select]]|date=July 1997|page=92}}</ref>
+<ref name="LATimes review">{{citation|url=https://www.latimes.com/archives/la-xpm-1997-06-29-ca-7952-story.html|title=Radiohead, 'OK Computer,' Capitol|work=[[Los Angeles Times]]|date=29 June 1997|access-date=6 April 2020|last=Scribner|first=Sara}}</ref>
+<ref name="RS review">{{citation | last = Kemp | first = Mark | author-link = Mark Kemp | url = https://www.rollingstone.com/music/albumreviews/ok-computer-19970710 | title = OK Computer | magazine = [[Rolling Stone]] | date = 10 July 1997| access-date = 29 September 2008| archive-url = https://web.archive.org/web/20110117031912/http://www.rollingstone.com/music/albumreviews/ok-computer-19970710 | archive-date = 17 January 2011| url-status = live }}</ref>
+<ref name="Slant review">{{citation
+ | last = Cinquemani
+ | first = Sal
+ | url = https://slantmagazine.com/music/review/radiohead-ok-computer/1123
+ | title = Radiohead: OK Computer
+ | magazine = [[Slant Magazine]]
+ | date = 27 March 2007 | archive-url = https://web.archive.org/web/20110809090417/http://www.slantmagazine.com/music/review/radiohead-ok-computer/1123
+ | archive-date = 9 August 2011
+| url-status = live
+}}</ref>
+<ref name="Spin review">
+{{citation
+ | first = Barry
+ | last = Walters
+ | url = https://books.google.com/books?id=_uWz-QtMkI4C&pg=PA112
+ | title = Radiohead: OK Computer (Capitol)
+ | date = August 1997
+ | access-date = 6 April 2020
+| magazine = [[Spin (magazine)|Spin]]
+ | volume = 13
+ | issue = 5
+ | pages = 112–13}}</ref>
+<ref name="Tribreview">{{citation
+ | last = Kot
+ | first = Greg
+ | author-link = Greg Kot
+ | title = Radiohead: OK Computer (Capitol)
+ | newspaper = [[Chicago Tribune]]
+ | date = 4 July 1997 | url = https://www.chicagotribune.com/1997/07/04/radioheadok-computer-capitol-star-star-star-12ambition/
+ | archive-url = https://web.archive.org/web/20130118110121/http://articles.chicagotribune.com/1997-07-04/entertainment/9707040186_1_ambition-ugly-star
+ | archive-date = 18 January 2013 | url-status = live
+}}</ref>
+<ref name="ew">{{citation
+ |last        = Browne
+ |first       = David
+ |author-link = David Browne (journalist)
+ |url         = https://ew.com/article/1997/07/11/ok-computer/
+ |title       = OK Computer
+ |magazine    = [[Entertainment Weekly]]
+ |date        = 11 July 1997
+|archive-url  = https://web.archive.org/web/20120930071153/http://www.ew.com/ew/article/0,,20202376,00.html
+ |archive-date = 30 September 2012
+|url-status     = live
+}}</ref>
+<ref name="nme review">
+{{citation
+ | last = Oldham
+ | first = James
+ | url = https://www.nme.com/reviews/reviews/19980101000014reviews.html
+ | title = The Rise and Rise of the ROM Empire
+ | magazine = [[NME]]
+ | page = 54
+ | date = 14 June 1997
+| access-date = 6 April 2020
+| archive-url = https://web.archive.org/web/20000817181703/http://www.nme.com/reviews/reviews/19980101000014reviews.html
+ | archive-date = 17 August 2000
+| url-status = dead
+}}</ref>
+<ref name="pitchfork">{{citation
+ | last = Schreiber
+ | first = Ryan
+ | url = http://www.pitchforkmedia.com/record-reviews/r/radiohead/ok-computer.shtml
+ | archive-url = https://web.archive.org/web/20010303103405/http://www.pitchforkmedia.com/record-reviews/r/radiohead/ok-computer.shtml
+ | archive-date = 3 March 2001 | title = Radiohead: OK Computer: Pitchfork Review
+ | website = [[Pitchfork (website)|Pitchfork]]
+ | date = 1997
+ | access-date = 16 May 2009 | url-status = dead
+}}</ref>
+<ref name="q review">
+{{citation
+ | last = Cavanagh
+ | first = David
+ | author-link = David Cavanagh
+ | title = Moonstruck
+ | magazine = [[Q (magazine)|Q]]
+ | issue = 130
+ | date = July 1997
+ | url = http://www.qonline.co.uk/reviews/server.asp?id=18513
+ | access-date = 11 April 2019
+| archive-url = https://web.archive.org/web/20000423190213/http://www.qonline.co.uk/reviews/server.asp?id=18513
+ | archive-date = 23 April 2000}}</ref>
