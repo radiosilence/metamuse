@@ -1,36 +1,65 @@
 name: CI/CD
 
-# Checks a change, ending in `Checks`, the one status a ruleset should
-# require. The image, the Pulumi package and releases join this workflow with
-# the deployment; until then there is nothing to deliver.
+# Two halves in one run, so the second ships what the first built.
+#
+# CI checks the change and ends in `Checks`, the one status a ruleset should
+# require. Each job runs only for the domains the change touches (see
+# `changes`); a skipped job passes `Checks`, a failed or cancelled one fails
+# it. Jobs can therefore be added, renamed or skipped without touching branch
+# protection.
+#
+# CD runs after `Checks` has passed on main. Every push that rebuilt the image
+# moves its `main` tag; a push that changes the version also releases: the
+# image's version tags, the Pulumi package and the GitHub release, in that
+# order. CD ships what CI built: the static binaries from `linux-build`, which
+# are also what the image holds.
 on:
   push:
     branches: [main]
+  # Every PR, including ones stacked on another PR's branch.
   pull_request:
+  # Releases whatever version is not yet released: how a failed release is
+  # retried.
   workflow_dispatch:
 
 permissions:
   contents: read
 
 env:
+  # A task runs with the tools its job installed, never installing the rest
+  # of mise.toml on the way.
+  MISE_TASK_RUN_AUTO_INSTALL: "false"
   CARGO_TERM_COLOR: always
+  IMAGE: ghcr.io/${{ github.repository }}
 
-# A newer push supersedes an older run, since no run publishes anything.
+# A pull request's newer push cancels its older run; on main, a newer push
+# cancels an older one that releases nothing. A run that may release is in a
+# group of its own and is never cancelled, and nor is a manual run, which is
+# how a failed release is retried. The group is chosen before any job runs, so
+# it cannot ask `changes`: a push may release when its head commit is titled
+# `release: ` (as `mise run release` names its pull request) or changes the
+# crate's manifest, where the version lives.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: "ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || (startsWith(github.event.head_commit.message, 'release: ') || contains(github.event.head_commit.modified, 'Cargo.toml')) && format('release-{0}', github.sha) || 'main' }}"
+  cancel-in-progress: "${{ github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.event.head_commit.message, 'release: ') && !contains(github.event.head_commit.modified, 'Cargo.toml')) }}"
 
 jobs:
-  # Which domains the change touches, as allowlists of paths: a new top-level
-  # directory of code is invisible here until it is added. Anything but a pull
-  # request runs everything.
+  # ── CI ──────────────────────────────────────────────────────────────────
+
   changes:
     name: Changes
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
+      package: ${{ steps.filter.outputs.package }}
+      docker: ${{ steps.filter.outputs.docker }}
       deps: ${{ steps.filter.outputs.deps }}
+      release: ${{ steps.filter.outputs.release }}
+      version: ${{ steps.filter.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -38,14 +67,149 @@ jobs:
       - id: filter
         env:
           EVENT: ${{ github.event_name }}
+          HEAD_REF: ${{ github.head_ref }}
+          GH_TOKEN: ${{ github.token }}
+        # The domains a change touches, from its diff. A pull request's is
+        # against its base. A push's is against the last commit on main whose
+        # run passed, so a push whose run was cancelled or failed still
+        # reaches CD with the next one. A manual run, a release, a push with
+        # no passing run in its last two hundred commits, or a diff that cannot
+        # be worked out, runs everything.
+        #
+        # Allowlists, so the question is "did any source of this domain
+        # change?" rather than "was everything recognisably irrelevant?". The
+        # cost is that a new top-level directory of code is invisible here
+        # until it is added below. Markdown is documentation wherever it sits.
+        #
+        # Steps run under `bash -eo pipefail`, where grep finding nothing is
+        # a failing command rather than an answer, so every question is asked
+        # in a condition, and no grep exits early (`-q`) on a pipe whose
+        # writer would then fail.
         run: |
-          rust=true deps=true
-          if [ "$EVENT" = pull_request ] && files=$(git diff --name-only HEAD^1 HEAD); then
-            touches() { printf '%s\n' "$files" | grep -E "$1" > /dev/null; }
-            touches '^(src|migrations)/|^Cargo\.(toml|lock)$|^\.github/' || rust=false
-            touches '^Cargo\.(toml|lock)$|^\.cargo/|^\.github/' || deps=false
+          rust=true package=true docker=true deps=true release=false
+          version_of() { sed -n 's/^version = "\(.*\)"/\1/p' | head -1; }
+          base=HEAD^1
+          if [ "$EVENT" = "push" ]; then
+            base=
+            if passed=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci-cd.yml --branch main --event push \
+                  --status success --limit 1 --json headSha --jq '.[0].headSha // empty') \
+              && [ -n "$passed" ] && git fetch -q --deepen=200 origin main \
+              && git merge-base --is-ancestor "$passed" HEAD; then
+              base=$passed
+              # A re-run of a commit that passed diffs against its parent.
+              if [ "$passed" = "$(git rev-parse HEAD)" ]; then
+                base=HEAD^1
+              fi
+            else
+              echo "no passing run to diff against -- running everything"
+            fi
           fi
-          printf 'rust=%s\ndeps=%s\n' "$rust" "$deps" | tee -a "$GITHUB_OUTPUT"
+          # Whether this run releases, the one answer every release job reads.
+          # A pull request: a release PR (branch `release-v*`, or a version
+          # change), which runs everything. A push: it changes the version
+          # (against its parent, not the diff's base: a push landing while a
+          # release run is still going would otherwise release it again) and
+          # that version is not out yet; comparing with the latest release
+          # alone would let a push landing while a release ran release it
+          # again. A manual run: whatever version is not out yet. Only main
+          # releases. Only a 404 means the version is not out: any other
+          # error fails this job, since guessing either way releases twice or
+          # never.
+          version=$(version_of < Cargo.toml)
+          bumped=false
+          if [ "$(git show HEAD^1:Cargo.toml 2>/dev/null | version_of)" != "$version" ]; then
+            bumped=true
+          fi
+          case "$EVENT" in
+            pull_request)
+              case "$HEAD_REF" in release-v*) bumped=true ;; esac
+              release=$bumped
+              ;;
+            *)
+              if [ "$GITHUB_REF" = refs/heads/main ] && { [ "$EVENT" = workflow_dispatch ] || [ "$bumped" = true ]; }; then
+                if ! answer=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$version" 2>&1); then
+                  if [[ "$answer" != *"HTTP 404"* ]]; then
+                    echo "::error::could not tell whether v$version is released: $answer"
+                    exit 1
+                  fi
+                  release=true
+                fi
+              fi
+              ;;
+          esac
+          touches() { printf '%s\n' "$files" | grep -E "$1" | grep -vE '\.md$' > /dev/null; }
+          # A workflow change counts for every job on main, and on a pull request
+          # only for the workflow lint: a full run for every CI edit buys nothing
+          # main's own run does not catch.
+          github='|^\.github/'; [ "${{ github.event_name }}" != pull_request ] || github=
+          if [ "$EVENT" != "workflow_dispatch" ] && [ "$release" = false ] && [ -n "$base" ] && files=$(git diff --name-only "$base" HEAD); then
+            echo "changes since $(git rev-parse --short "$base"):"
+            printf '%s\n' "$files" | sed 's/^/  /'
+            # Anything cargo compiles or that decides how.
+            touches '^(src|migrations)/|^Cargo\.(toml|lock)$|^\.cargo/|^rust-toolchain'"$github" || rust=false
+            touches '^deploy/pulumi/'"$github" || package=false
+            # The static binaries and the image that copies them in: whenever
+            # the binary changed, since CD ships it.
+            if [ "$rust" = false ]; then
+              touches '^Dockerfile$|^Cargo\.lock$'"$github" || docker=false
+            fi
+            if [ "$EVENT" = "pull_request" ]; then
+              # A new advisory can land on any day; main audits every push.
+              touches '^Cargo\.lock$|Cargo\.toml$|^\.cargo/'"$github" || deps=false
+            fi
+          fi
+          # A pull request builds nothing, a release's included: main does.
+          [ "$EVENT" != pull_request ] || docker=false
+          {
+            echo "rust=$rust"
+            echo "package=$package"
+            echo "docker=$docker"
+            echo "deps=$deps"
+            echo "release=$release"
+            echo "version=$version"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  # The arm64 runners are few. A release cancels this repository's pull
+  # request runs, which are re-run from their page or by the next push, and
+  # main's runs older than it that release nothing, which it supersedes (its
+  # diff covers their commits). A later push is left alone, as is any run
+  # whose commit is titled `release: ` or changes the version, matching the
+  # workflow's concurrency rule. Best effort: a failure here is reported and
+  # holds nothing up. A job of
+  # its own, so only it holds a token that can cancel runs. The release
+  # builds wait for it, so they queue on the runners it frees.
+  make-room:
+    name: Make room for the release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: changes
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.changes.outputs.release == 'true'
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SELF: ${{ github.run_id }}
+        run: |
+          for status in requested queued pending waiting in_progress; do
+            gh run list --repo "$GITHUB_REPOSITORY" --workflow ci-cd.yml --status "$status" --limit 100 \
+              --json databaseId,event,headBranch,headSha,displayTitle \
+              --jq ".[] | select(.databaseId < $SELF)
+                | select(.event == \"pull_request\" or (.event == \"push\" and .headBranch == \"main\" and (.displayTitle | startswith(\"release: \") | not)))
+                | \"\\(.databaseId) \\(.event) \\(.headSha)\"" \
+              || echo "::warning::could not list $status runs" >&2
+          done | sort -u | while read -r id event sha; do
+            if [ "$event" = push ]; then
+              files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$sha" --jq '.files[].filename') || continue
+              if grep -qx 'Cargo.toml' <<< "$files"; then
+                continue
+              fi
+            fi
+            echo "cancelling run $id"
+            gh run cancel "$id" --repo "$GITHUB_REPOSITORY" || true
+          done
 
   test:
     name: Test
@@ -53,6 +217,11 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     timeout-minutes: 45
+    # A newer push cancels a PR's checks, never main's: a release run's
+    # publish jobs need these to finish.
+    concurrency:
+      group: test-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+      cancel-in-progress: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
@@ -71,13 +240,14 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     timeout-minutes: 30
+    concurrency:
+      group: lint-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+      cancel-in-progress: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
         with:
           toolchain: stable
-          components: clippy,rustfmt
-      - run: cargo fmt --all -- --check
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -85,21 +255,63 @@ jobs:
           cache-on-failure: true
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-  # Blocking. An advisory that cannot be fixed yet is acknowledged in
-  # .cargo/audit.toml with its reason.
+  format:
+    name: Check Formatting
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: stable
+      - run: cargo fmt --all -- --check
+
   audit:
     name: Security Audit
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.deps == 'true'
     timeout-minutes: 15
+    # Blocking. An advisory that cannot be fixed yet is acknowledged in
+    # .cargo/audit.toml with its reason.
+    #
+    # cargo-audit run directly: its exit code is the gate. Unsound and
+    # unmaintained advisories are printed as warnings and do not fail it; a
+    # vulnerability does. rustsec/audit-check reported through a check run
+    # it created and then updated, and that update came back 404 now and
+    # then, failing the job after a clean audit.
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: cargo install cargo-audit --locked --version 0.23.0
       - run: cargo audit
 
-  # CHANGELOG.md is generated from changelog.d/, so a pull request's fragments
-  # are checked, and the file itself only where the change writes it.
+  chart:
+    name: Chart
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.package == 'true'
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: deploy/pulumi
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          install_args: node aube
+      - run: aube install --frozen-lockfile
+      - run: aube run check
+      - run: aube run build
+
+  # CHANGELOG.md is generated from changelog.d/ (mise run changelog). A pull
+  # request adds fragments without regenerating it, so only its fragments and
+  # the released versions are checked; one that writes CHANGELOG.md, as a
+  # release does, must write exactly what the fragments make. Every change
+  # carries a fragment, so this runs for all of them.
   changelog:
     name: Changelog
     runs-on: ubuntu-latest
@@ -115,13 +327,128 @@ jobs:
           EVENT: ${{ github.event_name }}
           MISE_TASK_RUN_AUTO_INSTALL: "false"
         run: |
-          if [ "$EVENT" = pull_request ] && git diff --name-only HEAD^1 HEAD | grep -x CHANGELOG.md > /dev/null; then
+          if [ "$EVENT" = "pull_request" ] && git diff --name-only HEAD^1 HEAD | grep -x CHANGELOG.md >/dev/null; then
             mise run changelog --check
           else
             mise run changelog --lint
           fi
 
-  # The workflows themselves, and the scripts in them.
+  # The crate, the Pulumi package and the image it deploys share one version
+  # number: the package pins the image by `APP_VERSION`. Runs on pull requests
+  # too, so one that moves a single number fails before it merges.
+  version:
+    name: Version
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.package == 'true'
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          install_args: node
+      - run: mise run versions
+
+  # The static binary, in release, once per architecture: the image copies
+  # it in and a release attaches the same tarball, for hosts without
+  # containers. Built on runners pinned to an OS version, each on its own
+  # architecture, with the Rust cache.
+  linux-build:
+    name: Build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    needs: [changes, make-room]
+    if: ${{ !cancelled() && needs.changes.outputs.docker == 'true' && (needs.make-room.result == 'success' || needs.make-room.result == 'skipped') }}
+    timeout-minutes: 45
+    concurrency:
+      group: linux-build-${{ matrix.arch }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # musl-gcc for bundled SQLite.
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools musl-dev
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: ${{ matrix.target }}
+          cache-on-failure: true
+      # Tarred, because an artifact does not keep the executable bit; the
+      # tarball is the release's download as it stands.
+      - run: |
+          cargo build --release --locked -p metamuse --target ${{ matrix.target }}
+          tar -czf metamuse-linux-${{ matrix.arch }}.tar.gz -C target/${{ matrix.target }}/release metamuse
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: metamuse-linux-${{ matrix.arch }}
+          path: metamuse-linux-${{ matrix.arch }}.tar.gz
+          # Long enough to re-run a failed publish weeks later.
+          retention-days: ${{ needs.changes.outputs.release == 'true' && 90 || 7 }}
+
+  # The binaries above on `scratch`, for both architectures. Nothing runs in
+  # the image's build, so neither architecture needs emulation. Main pushes it
+  # under the commit, in parallel with the checks: nothing deploys a commit
+  # tag, and CD moves `main`, and a release's version tags and `latest`, onto
+  # it only once `Checks` has passed.
+  container:
+    name: Container image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [changes, linux-build]
+    if: ${{ !cancelled() && needs.linux-build.result == 'success' }}
+    concurrency:
+      group: container-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: metamuse-linux-*
+      - run: |
+          mkdir -p dist/amd64 dist/arm64
+          tar -xzf metamuse-linux-amd64/metamuse-linux-amd64.tar.gz -C dist/amd64
+          tar -xzf metamuse-linux-arm64/metamuse-linux-arm64.tar.gz -C dist/arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          # The build record would be uploaded as an artifact of this run,
+          # alongside the ones the release attaches.
+          DOCKER_BUILD_RECORD_UPLOAD: false
+        with:
+          context: dist
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+          # Read by `container-main`, so `main` only moves forward.
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+
+  # Always runs: the workflows are checked wherever the change is, and the
+  # image bundles shellcheck for the `run:` scripts.
   actionlint:
     name: Actionlint
     runs-on: ubuntu-latest
@@ -130,13 +457,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 -color
 
-  # Passes when every job passed or was skipped, so that jobs can be added,
-  # renamed or skipped without touching branch protection.
+  # The one status a ruleset should require. Skipped jobs are domains the
+  # change does not touch and pass; anything failed or cancelled fails it.
   checks:
     name: Checks
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [changes, test, lint, audit, changelog, actionlint]
+    needs: [changes, actionlint, make-room, test, lint, format, audit, chart, changelog, version, linux-build, container]
     if: always()
     steps:
       - env:
@@ -148,3 +475,200 @@ jobs:
             echo "::error::not passed: $bad"
             exit 1
           fi
+
+  # ── CD ──────────────────────────────────────────────────────────────────
+  #
+  # Main only, after `Checks`. `checks` runs whatever its needs did, so every
+  # job here states the results it depends on rather than relying on the
+  # default, which would skip it whenever any job upstream was skipped.
+
+  # `main` and `sha-<short>` follow the last commit whose checks passed and
+  # changed the image. Retagging needs no rebuild. A release run and a later
+  # push can finish in either order, so `main` moves only to a commit that
+  # descends from the one it holds.
+  container-main:
+    name: Container image (main)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [changes, checks, container]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.checks.result == 'success' && needs.container.result == 'success' }}
+    # One at a time across runs: two that read the tag together could both
+    # see their commit ahead, and the one finishing last would win. A group
+    # keeps one pending job and cancels it when another queues, so release
+    # runs, which must not be cancelled, wait in a group of their own.
+    concurrency:
+      group: container-main${{ needs.changes.outputs.release == 'true' && '-release' || '' }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # A missing tag, a tag without the label, or a labelled commit that
+      # history no longer leads to (gone, or diverged after a force-push)
+      # retags. Any other failure is retried, then fails the job: retagging on
+      # a guess can move `main` backwards.
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          attempt() {
+            local n
+            for n in 1 2 3; do
+              "$@" && return 0
+              sleep $((n * 10))
+            done
+            return 1
+          }
+          read_tag() {
+            if docker buildx imagetools inspect "$IMAGE:main" --format '{{json .Image}}' > tag.json 2> tag.err; then
+              current=$(jq -r '[.. | objects | .config.Labels?["org.opencontainers.image.revision"]? // empty][0] // empty' tag.json)
+            elif grep -qF "$IMAGE:main: not found" tag.err; then
+              current=
+            else
+              cat tag.err >&2
+              return 1
+            fi
+          }
+          compare() {
+            if gh api "repos/$GITHUB_REPOSITORY/compare/$current...$GITHUB_SHA" --jq .status > compare.out 2> compare.err; then
+              status=$(cat compare.out)
+            elif grep -q 'HTTP 404' compare.err; then
+              status=gone
+            else
+              cat compare.err >&2
+              return 1
+            fi
+          }
+          tags=(-t "$IMAGE:sha-${GITHUB_SHA::7}" -t "$IMAGE:main")
+          attempt read_tag || { echo "::error::cannot read $IMAGE:main"; exit 1; }
+          if [ -n "$current" ] && [ "$current" != "$GITHUB_SHA" ]; then
+            attempt compare || { echo "::error::cannot compare $current with $GITHUB_SHA"; exit 1; }
+            case "$status" in
+              ahead) ;;
+              gone|diverged) echo "::notice::main holds $current, which history no longer leads to ($status); retagging" ;;
+              *)
+                echo "::notice::main holds $current, which this commit does not descend from ($status); leaving it"
+                tags=(-t "$IMAGE:sha-${GITHUB_SHA::7}")
+                ;;
+            esac
+          fi
+          docker buildx imagetools create "${tags[@]}" "$IMAGE:$GITHUB_SHA"
+
+  # The image this commit already pushed, tagged with the release's version,
+  # its major.minor and major, and `latest`. Retagging needs no rebuild, and
+  # repeats safely.
+  container-release:
+    name: Container image (release tags)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [changes, checks, container]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.changes.outputs.release == 'true' && needs.checks.result == 'success' && needs.container.result == 'success' }}
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.changes.outputs.version }}
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: |
+          docker buildx imagetools create \
+            -t "$IMAGE:v$VERSION" -t "$IMAGE:v${VERSION%.*}" -t "$IMAGE:v${VERSION%%.*}" -t "$IMAGE:latest" \
+            "$IMAGE:$GITHUB_SHA"
+
+  # After the image's version tag, which the package pins: a published package
+  # promises an image that exists, and a package version cannot be reused.
+  publish-chart:
+    name: Publish chart
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [container-release]
+    if: ${{ !cancelled() && needs.container-release.result == 'success' }}
+    permissions:
+      contents: read
+      packages: write
+    defaults:
+      run:
+        working-directory: deploy/pulumi
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          install_args: node aube
+      - run: aube install --frozen-lockfile
+      # A version cannot be published twice, so a retried release skips one
+      # already out and goes on to the GitHub release. Only a 404 means it is
+      # not out; any other error fails rather than guessing. npm, which comes
+      # with node, does the registry's part: the skip reads its E404.
+      - env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          npm config set --location=user @radiosilence:registry https://npm.pkg.github.com
+          npm config set --location=user //npm.pkg.github.com/:_authToken "$NODE_AUTH_TOKEN"
+          spec="$(node -p 'const p = require("./package.json"); p.name + "@" + p.version')"
+          if out=$(npm view "$spec" version 2>&1); then
+            echo "$spec is already published"
+            exit 0
+          fi
+          if [[ "$out" != *E404* ]]; then
+            echo "::error::cannot tell whether $spec is published: $out"
+            exit 1
+          fi
+          npm publish
+
+  # Last, so a release never names an image or a package that does not exist.
+  # Creates the tag through the API, on the commit that was built; the notes
+  # are the version's section of CHANGELOG.md, and the downloads are the
+  # tarballs the image was built from.
+  create-release:
+    name: Create Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [changes, checks, linux-build, container-release, publish-chart]
+    # Every need having run, not merely not failed: a release without one of
+    # its parts is not a release.
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.checks.result == 'success' && needs.linux-build.result == 'success' && needs.container-release.result == 'success' && needs.publish-chart.result == 'success' && needs.changes.outputs.release == 'true' }}
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.changes.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Release notes
+        run: |
+          awk -v h="## $VERSION" '$0==h{f=1;next} f&&/^## /{exit} f' CHANGELOG.md > notes.md
+          if ! grep -q . notes.md; then
+            echo "::error::CHANGELOG.md has no section for $VERSION"
+            exit 1
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          pattern: metamuse-linux-*
+      # Release writes go through RELEASE_TOKEN: a release made with the
+      # workflow token starts no workflows of its own.
+      - name: Check the release token
+        env:
+          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: |
+          if [ -z "$RELEASE_TOKEN" ]; then
+            echo "::error::RELEASE_TOKEN is not set; the release cannot be published"
+            exit 1
+          fi
+      - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        with:
+          token: ${{ secrets.RELEASE_TOKEN }}
+          tag_name: v${{ env.VERSION }}
+          target_commitish: ${{ github.sha }}
+          name: v${{ env.VERSION }}
+          body_path: notes.md
+          files: artifacts/**/*.tar.gz

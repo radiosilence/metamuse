@@ -1,0 +1,1 @@
+- **It ships as a container image, Linux binaries and a Pulumi package.** `@radiosilence/metamuse-pulumi` runs it in Kubernetes for the pods it is told may call it, and at a public hostname only where it is given one.
