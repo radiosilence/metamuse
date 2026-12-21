@@ -45,11 +45,42 @@ pub fn reviews(source: &str, article: &str) -> Vec<Review> {
             if let (Some(name), Some(cell)) = (name, cell)
                 && !name.is_empty()
             {
-                reviews.extend(review(name, cell, &citations, article));
+                reviews.extend(verdicts(&name, cell, &citations, article));
             }
         }
     }
     reviews
+}
+
+/// A publication that reviewed the album twice has both scores in one cell, a
+/// line each. Any other line break is part of a single verdict.
+fn verdicts(
+    publication: &str,
+    cell: &str,
+    citations: &HashMap<String, String>,
+    article: &str,
+) -> Vec<Review> {
+    let read = |cell: &str| review(publication.to_string(), cell, citations, article);
+    let each: Option<Vec<Review>> = lines(cell)
+        .into_iter()
+        .map(|line| read(line).filter(|r| r.score.is_some()))
+        .collect();
+    each.unwrap_or_else(|| read(cell).into_iter().collect())
+}
+
+/// `cell` divided at each `<br>`, however it is written.
+fn lines(cell: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut rest = cell;
+    let lower = cell.to_ascii_lowercase();
+    while let Some(at) = lower[cell.len() - rest.len()..].find("<br")
+        && let Some(len) = rest[at..].find('>')
+    {
+        lines.push(&rest[..at]);
+        rest = &rest[at + len + 1..];
+    }
+    lines.push(rest);
+    lines
 }
 
 fn review(
@@ -396,6 +427,27 @@ mod tests {
         assert_eq!(tribune.rating.as_deref(), Some("3.5/4"));
         assert_eq!((tribune.score, tribune.best), (Some(3.5), Some(4.0)));
         assert_eq!(from(&reviews, "Pitchfork").score, Some(10.0));
+    }
+
+    #[test]
+    fn two_scores_in_one_cell_are_two_reviews() {
+        let source = r#"{{Album ratings
+| rev1 = ''[[Pitchfork (website)|Pitchfork]]''
+| rev1score = 8.1/10 <small>(1998)</small><ref>{{cite web|url=https://p.example/1998|date=1998}}</ref><BR />9.3/10 <small>(2017)</small><ref>{{cite web|url=https://p.example/2017|date=2017}}</ref>
+| rev2 = Q
+| rev2score = 4/5<br>(reissue)
+}}"#;
+        let reviews = reviews(source, ARTICLE);
+        let scores: Vec<_> = reviews.iter().map(|r| (r.score, r.url.as_str())).collect();
+        assert_eq!(
+            scores,
+            [
+                (Some(8.1), "https://p.example/1998"),
+                (Some(9.3), "https://p.example/2017"),
+                (Some(4.0), ARTICLE),
+            ]
+        );
+        assert_eq!(reviews[0].rating.as_deref(), Some("8.1/10 (1998)"));
     }
 
     #[test]

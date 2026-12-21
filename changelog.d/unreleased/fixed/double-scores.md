@@ -1,0 +1,1 @@
+- **Two scores from one publication are two reviews.** Where Wikipedia gives an original and a later score in one cell, they were joined into one unreadable rating.
