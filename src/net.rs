@@ -63,6 +63,8 @@ const POLICIES: &[Policy] = &[
     policy("critiquebrainz.org", 1000),
     // 50 requests in 5 seconds.
     policy("api.deezer.com", 200),
+    // About 20 requests a minute.
+    policy("itunes.apple.com", 3100),
     // 30 requests a minute on the free key.
     policy("www.theaudiodb.com", 2100),
 ];

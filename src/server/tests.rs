@@ -5,13 +5,17 @@ use tower::ServiceExt;
 use super::*;
 use crate::lookup::tests::{RADIOHEAD, Test};
 
-const OPTIONS: Options = Options {
-    behind_proxy: false,
-    any_host: true,
-};
-
 fn app(test: &Test) -> Router {
-    router(api::schema(test.service.clone()), OPTIONS)
+    keyed(test, None)
+}
+
+fn keyed(test: &Test, key: Option<&str>) -> Router {
+    let options = Options {
+        behind_proxy: false,
+        any_host: true,
+        key: key.map(Arc::from),
+    };
+    router(api::schema(test.service.clone()), options)
 }
 
 async fn body(response: Response) -> Value {
@@ -56,6 +60,33 @@ async fn a_complete_answer_may_be_cached_and_is_not_sent_twice() {
     );
     let second = app(&test).oneshot(cached(Some(&etag))).await.unwrap();
     assert_eq!(second.status(), StatusCode::NOT_MODIFIED);
+}
+
+#[tokio::test]
+async fn a_key_is_asked_for_everywhere_but_the_health_check() {
+    let test = Test::new().await;
+    let status = |path: &str, authorization: Option<&str>| {
+        let mut request = posted(path, &json!({"query": "{__typename}"}));
+        if let Some(value) = authorization {
+            let value = HeaderValue::from_str(value).unwrap();
+            request.headers_mut().insert(header::AUTHORIZATION, value);
+        }
+        let app = keyed(&test, Some("secret"));
+        async move { app.oneshot(request).await.unwrap().status() }
+    };
+    for path in ["/graphql", "/mcp", "/mcp/more"] {
+        for wrong in [None, Some("Bearer "), Some("Bearer secreT"), Some("secret")] {
+            let status = status(path, wrong).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} {wrong:?}");
+        }
+    }
+    assert_eq!(
+        status("/graphql", Some("bearer secret")).await,
+        StatusCode::OK
+    );
+    let health = Request::get("/healthz").body(Body::empty()).unwrap();
+    let health = keyed(&test, Some("secret")).oneshot(health).await.unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
 }
 
 #[tokio::test]

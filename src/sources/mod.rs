@@ -5,6 +5,7 @@ mod commons;
 mod cover_art;
 mod critiquebrainz;
 mod deezer;
+mod itunes;
 mod listenbrainz;
 pub mod musicbrainz;
 mod theaudiodb;
@@ -78,6 +79,7 @@ pub fn registry() -> Vec<Arc<dyn Source>> {
         // Before Deezer, since its similar artists carry ids.
         Arc::new(listenbrainz::ListenBrainz),
         Arc::new(deezer::Deezer),
+        Arc::new(itunes::Itunes),
         Arc::new(critiquebrainz::CritiqueBrainz),
     ]
 }

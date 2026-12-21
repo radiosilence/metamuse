@@ -15,6 +15,10 @@ type Labels = Record<string, string>;
 const NAME = "metamuse";
 const SERVICE = `${NAME}-service`;
 const PORT = 8080;
+/** Where every request needs the key; all that Traefik may reach. */
+const PUBLIC_PORT = 8081;
+/** Its Service is `metamuse-public-service`. */
+const PUBLIC = `${NAME}-public`;
 /** The uid the image runs as. */
 const UID = 65532;
 
@@ -24,7 +28,7 @@ const UID = 65532;
  * that node and runs one replica. Losing the file costs only the time to fetch
  * everything again.
  *
- * Reachable by `callers` alone unless `hostname` is given.
+ * Reachable by `callers` alone, unless `published`.
  */
 export function createMetamuse(
   provider: k8s.Provider,
@@ -37,10 +41,11 @@ export function createMetamuse(
     /** Labels of the pods in this namespace that may call it. */
     callers: Labels[];
     /**
-     * Publishes it at this hostname through Traefik, to anybody: it has no
-     * sign-in, only limits for each address.
+     * Publishes it at a hostname through Traefik, on a port of its own where
+     * every request must carry `key` as a bearer token. `callers` need none.
+     * The key is at least 16 printable characters.
      */
-    hostname?: string;
+    published?: { hostname: string; key: pulumi.Input<string> };
     /** Artists and albums kept before those longest unasked for make way. */
     maxEntities?: number;
     /** A Secret to pull the image with, while its repository is private. */
@@ -52,6 +57,14 @@ export function createMetamuse(
   const options = { provider };
   const labels = { app: NAME };
 
+  const secret =
+    opts.published &&
+    new k8s.core.v1.Secret(
+      `${NAME}-key`,
+      { metadata: { name: `${NAME}-key`, namespace }, stringData: { key: opts.published.key } },
+      options,
+    );
+
   const deployment = new k8s.apps.v1.Deployment(
     NAME,
     {
@@ -62,7 +75,11 @@ export function createMetamuse(
         strategy: { type: "Recreate" },
         selector: { matchLabels: labels },
         template: {
-          metadata: { labels },
+          metadata: {
+            labels,
+            // A changed key restarts the pod, which reads it only at start.
+            ...(secret && { annotations: { "metamuse/key-version": secret.metadata.resourceVersion } }),
+          },
           spec: {
             nodeSelector: { "kubernetes.io/hostname": opts.node },
             automountServiceAccountToken: false,
@@ -97,11 +114,22 @@ export function createMetamuse(
                 name: NAME,
                 image: VERSIONS.metamuse,
                 imagePullPolicy: "IfNotPresent",
-                ports: [{ name: "http", containerPort: PORT }],
+                ports: [
+                  { name: "http", containerPort: PORT },
+                  ...(secret ? [{ name: "public", containerPort: PUBLIC_PORT }] : []),
+                ],
                 env: [
                   { name: "BIND_ADDR", value: `0.0.0.0:${PORT}` },
                   { name: "DATABASE_PATH", value: "/data/metamuse.db" },
-                  { name: "BEHIND_PROXY", value: String(opts.hostname !== undefined) },
+                  ...(secret
+                    ? [
+                        { name: "PUBLIC_BIND_ADDR", value: `0.0.0.0:${PUBLIC_PORT}` },
+                        {
+                          name: "PUBLIC_KEY",
+                          valueFrom: { secretKeyRef: { name: secret.metadata.name, key: "key" } },
+                        },
+                      ]
+                    : []),
                   ...(opts.maxEntities === undefined
                     ? []
                     : [{ name: "MAX_ENTITIES", value: String(opts.maxEntities) }]),
@@ -146,6 +174,17 @@ export function createMetamuse(
     options,
   );
 
+  if (opts.published) {
+    new k8s.core.v1.Service(
+      `${PUBLIC}-service`,
+      {
+        metadata: { name: `${PUBLIC}-service`, namespace },
+        spec: { selector: labels, ports: [{ port: 80, targetPort: PUBLIC_PORT }] },
+      },
+      options,
+    );
+  }
+
   // In by the callers named, and Traefik where it is published. Out to DNS and
   // to public HTTPS, where the sources are. The kubelet's probes are subject
   // to neither.
@@ -156,7 +195,7 @@ export function createMetamuse(
       spec: {
         podSelector: { matchLabels: labels },
         policyTypes: ["Ingress", "Egress"],
-        ingress: ingress(opts.callers, opts.hostname !== undefined),
+        ingress: ingress(opts.callers, opts.published !== undefined),
         egress: [
           {
             to: [{ namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "kube-system" } } }],
@@ -183,25 +222,40 @@ export function createMetamuse(
   );
 
   return {
-    routes: opts.hostname === undefined ? [] : [{ service: NAME, hostname: opts.hostname }],
+    routes: opts.published ? [{ service: PUBLIC, hostname: opts.published.hostname }] : [],
     deployment,
     /** Where callers in this namespace reach it. */
     url: `http://${SERVICE}`,
   } satisfies Deployed & Record<string, unknown>;
 }
 
-/** Who may connect. An empty `from` would admit everybody, so nobody is no rule. */
+/**
+ * Who may connect, and to which port. An empty `from` would admit everybody, so
+ * nobody is no rule.
+ */
 export function ingress(callers: Labels[], published: boolean) {
-  const from = [
-    ...callers.map((matchLabels) => ({ podSelector: { matchLabels } })),
+  const rule = (from: object[], port: number) => ({ from, ports: [{ protocol: "TCP", port }] });
+  return [
+    ...(callers.length > 0
+      ? [
+          rule(
+            callers.map((matchLabels) => ({ podSelector: { matchLabels } })),
+            PORT,
+          ),
+        ]
+      : []),
     ...(published
       ? [
-          {
-            namespaceSelector: {},
-            podSelector: { matchLabels: { "app.kubernetes.io/name": "traefik" } },
-          },
+          rule(
+            [
+              {
+                namespaceSelector: {},
+                podSelector: { matchLabels: { "app.kubernetes.io/name": "traefik" } },
+              },
+            ],
+            PUBLIC_PORT,
+          ),
         ]
       : []),
   ];
-  return from.length === 0 ? [] : [{ from, ports: [{ protocol: "TCP", port: PORT }] }];
 }

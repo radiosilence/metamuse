@@ -1,0 +1,1 @@
+- **Artists have moving pictures.** `motion` lists previews of the artist's own music videos from iTunes, each an MP4 with a still and a link to the whole video.

@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 
 use crate::lookup::{Answer, Ask, Caller, Known, LookupStatus, Service};
 use crate::model::{
-    Candidate, Controversy, Image, Kind, Link, Query as Words, Review, Similar, Text, mbid,
+    Candidate, Controversy, Image, Kind, Link, Motion, Query as Words, Review, Similar, Text, mbid,
 };
 
 pub type MusicSchema = Schema<Query, EmptyMutation, EmptySubscription>;
@@ -120,6 +120,8 @@ struct Artist {
     genres: Vec<String>,
     biographies: Vec<Text>,
     images: Vec<Image>,
+    /// Moving pictures, each to be shown with its `link`.
+    motion: Vec<Motion>,
     similar: Vec<Similar>,
     /// As others have reported them, each with its source.
     controversies: Vec<Controversy>,
@@ -152,6 +154,7 @@ impl From<Known> for Artist {
             genres: all.genres,
             biographies: all.texts,
             images: all.images,
+            motion: all.motion,
             similar: all.similar,
             controversies: all.controversies,
             links: all.links,
