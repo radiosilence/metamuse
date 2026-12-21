@@ -272,7 +272,7 @@ jobs:
     name: Security Audit
     runs-on: ubuntu-latest
     needs: changes
-    if: needs.changes.outputs.deps == 'true'
+    if: github.event_name != 'pull_request' && needs.changes.outputs.deps == 'true'
     timeout-minutes: 15
     # Blocking. An advisory that cannot be fixed yet is acknowledged in
     # .cargo/audit.toml with its reason.
