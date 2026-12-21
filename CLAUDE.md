@@ -13,12 +13,20 @@ Every change adds one fragment under `changelog.d/unreleased/<section>/`, holdin
 
 ## CI/CD
 
-`.github/workflows/ci-cd.yml` ends in `Checks`, the only status a ruleset should require. The `changes` job decides from the diff which jobs run, as allowlists of paths: a new top-level directory of code needs adding to it.
+`.github/workflows/ci-cd.yml` is one pipeline. CI ends in `Checks`, the only status a ruleset should require; CD follows it on main and ships what CI built. The `changes` job decides from the diff which jobs run, as allowlists of paths: a new top-level directory of code needs adding to it.
+
+A pull request runs the checks alone. The static binaries and the image are built on main, so a change that breaks only those shows there.
+
+## Releasing
+
+`mise run release patch|minor|major` (or the Release workflow) opens a release pull request. Merging it is the release: the image's version tags, then the Pulumi package that pins that image, then the GitHub release. `Cargo.toml`, `deploy/pulumi/package.json` and `APP_VERSION` in `deploy/pulumi/src/versions.ts` share one version, which `mise run versions` checks. A release that failed part way is retried by re-running that run's failed jobs. A manual run on main does it only where the version's image tag is not out yet, since that tag never moves to another commit. Both need the `RELEASE_TOKEN` secret.
+
+Deploying is jaritanet's: it pins the Pulumi package.
 
 ## Check
 
 ```sh
-mise run check   # format, clippy, tests, actionlint, changelog
+mise run check   # format, clippy, tests, actionlint, changelog, the Pulumi package, versions
 ```
 
 ## Rules

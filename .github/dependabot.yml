@@ -1,5 +1,8 @@
 # Weekly, grouped: one PR per ecosystem rather than one per crate. Action SHAs
-# are pinned, so without this they would never move.
+# and the Dockerfile's base are pinned, so without this they would never move.
+#
+# No npm entry for deploy/pulumi: Dependabot does not know aube-lock.yaml, so it
+# would leave the lockfile behind package.json.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -10,3 +13,7 @@ updates:
     directory: /
     schedule: { interval: weekly }
     groups: { cargo: { patterns: ["*"] } }
+  - package-ecosystem: docker
+    directory: /
+    schedule: { interval: weekly }
+    groups: { docker: { patterns: ["*"] } }

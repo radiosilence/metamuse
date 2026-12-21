@@ -25,6 +25,22 @@ cargo run --release -- schema     # print the GraphQL schema
 
 `serve` answers GraphQL at `/graphql`, MCP at `/mcp`, and `ok` at `/healthz`.
 
+### Deploying it
+
+Each release has a container image, `ghcr.io/radiosilence/metamuse`, and static Linux binaries for amd64 and arm64. The image keeps its database in `/data`.
+
+`@radiosilence/metamuse-pulumi` deploys that image to Kubernetes, as one replica with its database on a node's disk:
+
+```ts
+const metamuse = createMetamuse(provider, namespace, {
+  node: "my-node",
+  callers: [{ "app.kubernetes.io/name": "koan" }],
+});
+// metamuse.url is where those callers reach it.
+```
+
+Only the pods named in `callers` can connect. A `hostname` publishes it through Traefik as well, to anybody: there is no sign-in.
+
 ## Asking
 
 ```graphql
@@ -87,6 +103,7 @@ src/lookup.rs    answers from the store and queues what is missing
 src/api.rs       the GraphQL schema
 src/mcp.rs       the same schema as two MCP tools
 src/server.rs    HTTP
+deploy/pulumi/   the Pulumi package
 ```
 
 Adding a source is a file implementing `Source`, a line in `registry()` in `src/sources/mod.rs`, and its host's pace in `src/net.rs`. Entities already held are asked about the next time somebody looks them up.

@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+#MISE description="Check and build the Pulumi package"
+set -euo pipefail
+cd deploy/pulumi
+aube install --frozen-lockfile
+aube run check
+aube run build

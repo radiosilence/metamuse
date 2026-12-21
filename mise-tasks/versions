@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+#MISE description="Fail unless the crate, the Pulumi package and the image it deploys share one version"
+set -euo pipefail
+crate=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+chart=$(node -p "require('./deploy/pulumi/package.json').version")
+app=$(sed -n 's/^export const APP_VERSION = "\(.*\)";/\1/p' deploy/pulumi/src/versions.ts)
+if [ "$crate" != "$chart" ] || [ "$crate" != "$app" ]; then
+    echo "versions disagree: Cargo.toml $crate, package.json $chart, versions.ts $app"
+    exit 1
+fi
