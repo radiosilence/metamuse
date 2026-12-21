@@ -1,7 +1,20 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 ### Added
 
+- **It ships as a container image, Linux binaries and a Pulumi package.** `@radiosilence/metamuse-pulumi` runs it in Kubernetes for the pods it is told may call it, and at a public hostname only where it is given one.
 - **Artists and albums are looked up from one shared cache.** GraphQL over HTTP and two MCP tools answer for up to a hundred artists or albums at once, by MusicBrainz id or by name, with biographies, pictures, genres, review scores, similar artists, controversies and links. What is known comes back immediately; what is missing is fetched from nine sources at the pace each allows, and the answer says when to ask again.
+- **Artists have moving pictures.** `motion` lists previews of the artist's own music videos from iTunes, each an MP4 with a still and a link to the whole video.
+- **It can be published behind a key.** `PUBLIC_BIND_ADDR` opens a second address where every request must carry `PUBLIC_KEY` as a bearer token. The Pulumi package's `published` option puts that address behind Traefik, and pods inside the cluster still need no key.
+
+### Fixed
+
+- **An album is found when its printed credit spells the artist differently.** Fela Kuti's *Zombie* is credited to "Fẹla and Afrika 70" and came back as not found.
+- **Two scores from one publication are two reviews.** Where Wikipedia gives an original and a later score in one cell, they were joined into one unreadable rating.
+- **A name refused by a busy source is retried within seconds.** MusicBrainz refuses requests at random when it is busy, and each refusal doubled the wait of the name it fell on, up to several minutes. The wait is now at most eight seconds, and a source that is down still pauses its whole queue.
+
+### Internal
+
+- **Pull requests skip the security audit.** Pull requests run formatting, lint and tests; the security audit runs on `main`.
