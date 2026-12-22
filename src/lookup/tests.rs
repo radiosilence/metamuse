@@ -21,7 +21,8 @@ const LIMITS: Limits = Limits {
 };
 const LONG: Duration = Duration::from_secs(10);
 
-/// Answers by host and path, and keeps count of what it was asked.
+/// Answers by host and path, and keeps count of what it was asked. A path may
+/// be followed by `?` and words that have to be in the query.
 #[derive(Clone, Default)]
 pub struct StandIn {
     routes: Arc<Mutex<HashMap<String, (StatusCode, Value)>>>,
@@ -62,7 +63,18 @@ impl Test {
         let answering = sources.clone();
         let app = axum::Router::new().fallback(move |uri: Uri| {
             let path = uri.path().trim_start_matches('/').to_string();
-            let answer = answering.routes.lock().get(&path).cloned();
+            let query = uri.query().unwrap_or_default();
+            let routes = answering.routes.lock();
+            let narrower = routes.iter().find(|(route, _)| {
+                route
+                    .split_once('?')
+                    .is_some_and(|(at, words)| at == path && query.contains(words))
+            });
+            let answer = narrower
+                .map(|(_, answer)| answer)
+                .or_else(|| routes.get(&path));
+            let answer = answer.cloned();
+            drop(routes);
             answering.asked.lock().push(path);
             async move {
                 let (status, body) = answer.unwrap_or((StatusCode::NOT_FOUND, json!({})));
@@ -108,6 +120,29 @@ impl Test {
             json!({"images": [{"image": "https://x/1.png", "front": true, "approved": true}]}),
         );
         test
+    }
+
+    /// As `stocked`, and Wikidata knows Radiohead too.
+    async fn identified() -> Self {
+        let test = Self::stocked().await;
+        let value = |value: &str| json!([{"mainsnak": {"datavalue": {"value": value}}}]);
+        test.sources.on(
+            "www.wikidata.org/w/api.php",
+            json!({"query": {"search": [{"title": "Q1"}]}, "entities": {"Q1": {
+                "id": "Q1",
+                "sitelinks": {"enwiki": {"title": "Radiohead"}},
+                "claims": {"P434": value(RADIOHEAD), "P18": value("Chosen.jpg")}
+            }}}),
+        );
+        test
+    }
+
+    async fn outcome(&self, source: &'static str) -> String {
+        let outcome = move |c: &mut rusqlite::Connection| {
+            let outcome = "SELECT outcome FROM facts WHERE source = ?1";
+            c.query_row(outcome, [source], |r| r.get(0))
+        };
+        self.service.db.run(outcome).await.unwrap()
     }
 
     async fn one(&self, ask: Ask, wait: Duration) -> Answer {
@@ -430,6 +465,73 @@ async fn text_under_no_licence_gives_way_to_an_article() {
     test.service.refresh(&asks, Caller::local()).await.unwrap();
     let with = test.one(radiohead(), LONG).await;
     assert_eq!(sources(with), ["Wikipedia"]);
+}
+
+#[tokio::test]
+async fn a_failed_search_does_not_lose_the_photograph_wikidata_chose() {
+    let test = Test::identified().await;
+    let photograph = |name: &str| {
+        json!({"title": format!("File:{name}"), "imageinfo": [{
+            "mime": "image/jpeg", "width": 600, "height": 600, "url": format!("https://x/{name}")
+        }]})
+    };
+    let commons = "commons.wikimedia.org/w/api.php";
+    test.sources.on(
+        &format!("{commons}?titles="),
+        json!({"query": {"pages": [photograph("Chosen.jpg")]}}),
+    );
+    test.sources.on(
+        &format!("{commons}?generator=search"),
+        json!({"error": {"code": "badvalue", "info": "It cannot be searched."}}),
+    );
+    let answer = test.one(radiohead(), LONG).await;
+    let images = answer.found.expect("known").all.images;
+    let urls: Vec<&str> = images.iter().map(|i| i.url.as_str()).collect();
+    assert_eq!(urls, ["https://x/Chosen.jpg"]);
+    // It is a failure still, and will be asked again.
+    assert_eq!(test.outcome("commons_photographs").await, "failed");
+}
+
+#[tokio::test]
+async fn an_article_that_is_not_there_is_an_absence() {
+    let test = Test::identified().await;
+    let answer = test.one(radiohead(), LONG).await;
+    assert_eq!(answer.status, LookupStatus::Ready);
+    assert_eq!(test.outcome("wikipedia").await, "missing");
+}
+
+#[tokio::test]
+async fn articles_on_an_artist_are_read_until_one_has_a_controversy() {
+    let test = Test::identified().await;
+    let page = |title: &str, extract: &str, notes: &str| {
+        json!({"query": {"pages": [{
+            "title": title,
+            "extract": extract,
+            "fullurl": "https://en.wikipedia.org/wiki/X",
+            "revisions": [{"slots": {"main": {"content": notes}}}]
+        }]}})
+    };
+    let notes = "== Life ==\n{{main|Personal life of Radiohead}}\n\
+                 == Image ==\n{{main|Public image of Radiohead}}";
+    let wikipedia = "en.wikipedia.org/w/api.php";
+    test.sources
+        .on(wikipedia, page("Radiohead", "A band.", notes));
+    test.sources.on(
+        &format!("{wikipedia}?titles=Personal"),
+        page("Personal life of Radiohead", "They live.", ""),
+    );
+    test.sources.on(
+        &format!("{wikipedia}?titles=Public"),
+        page(
+            "Public image of Radiohead",
+            "They are seen.\n== Controversies ==\nThere was one.",
+            "",
+        ),
+    );
+    let answer = test.one(radiohead(), LONG).await;
+    let controversies = answer.found.expect("known").all.controversies;
+    let texts: Vec<&str> = controversies.iter().map(|c| c.text.as_str()).collect();
+    assert_eq!(texts, ["There was one."]);
 }
 
 #[test]
