@@ -11,7 +11,8 @@ use parking_lot::Mutex;
 
 use crate::lookup::{Answer, Ask, Caller, Known, LookupStatus, Service};
 use crate::model::{
-    Candidate, Controversy, Image, Kind, Link, Motion, Query as Words, Review, Similar, Text, mbid,
+    Candidate, Controversy, Credited, Image, Kind, Link, Motion, Query as Words, Review, Similar,
+    Text, mbid,
 };
 
 pub type MusicSchema = Schema<Query, EmptyMutation, EmptySubscription>;
@@ -140,6 +141,9 @@ struct Artist {
 struct Album {
     release_group_mbid: ID,
     title: String,
+    /// Who it is by. Each `name` followed by its `joinPhrase` makes the credit
+    /// as printed.
+    artists: Vec<Credited>,
     /// Most agreed on first.
     genres: Vec<String>,
     descriptions: Vec<Text>,
@@ -175,6 +179,7 @@ impl From<Known> for Album {
         Self {
             release_group_mbid: known.mbid.into(),
             title: known.name,
+            artists: all.artists,
             genres: all.genres,
             descriptions: all.texts,
             images: all.images,

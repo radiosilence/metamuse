@@ -113,7 +113,9 @@ impl Test {
         );
         test.sources.on(
             &format!("musicbrainz.org/ws/2/release-group/{OK_COMPUTER}"),
-            json!({"title": "OK Computer"}),
+            json!({"title": "OK Computer", "artist-credit": [
+                {"name": "Radiohead", "artist": {"id": RADIOHEAD, "name": "Radiohead"}}
+            ]}),
         );
         test.sources.on(
             &format!("coverartarchive.org/release-group/{OK_COMPUTER}"),
@@ -295,6 +297,8 @@ async fn answers_come_back_in_the_order_asked() {
         .collect();
     assert_eq!(names, [Some("OK Computer"), None, Some("Radiohead")]);
     assert_eq!(answers[1].status, LookupStatus::NotFound);
+    let by = &answers[0].found.as_ref().expect("ready").all.artists;
+    assert_eq!(by[0].mbid.as_deref(), Some(RADIOHEAD));
 }
 
 #[tokio::test]

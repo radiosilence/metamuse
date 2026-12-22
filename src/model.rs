@@ -39,6 +39,9 @@ pub struct Found {
     /// asked about into another.
     #[serde(skip)]
     pub merged_into: Option<String>,
+    /// Who an album is by, in the order printed on it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub artists: Vec<Credited>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub genres: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -101,6 +104,16 @@ impl Ids {
             discogs_master: self.discogs_master.or(other.discogs_master),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, SimpleObject)]
+#[graphql(name = "AlbumArtist")]
+pub struct Credited {
+    pub mbid: Option<String>,
+    /// As printed on the album, which can differ from the artist's own name.
+    pub name: String,
+    /// What is printed after the name, spaces included: ` & `, ` feat. `.
+    pub join_phrase: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, SimpleObject)]
