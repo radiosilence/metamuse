@@ -9,21 +9,20 @@ use crate::net::Net;
 
 const HOST: &str = "en.wikipedia.org";
 const NAME: &str = "Wikipedia";
-/// What a heading about a controversy says, in lower case. Only words that
-/// mean one: "Politics" and "Public image" may be about anything.
-const CONTROVERSIES: [&str; 11] = [
-    "controvers",
+/// How the words of a heading that names something held against the artist
+/// begin. "Assault" and "scandal" are not here: the one may have been suffered,
+/// and the other is a common title.
+const CHARGES: [&str; 6] = [
     "allegation",
     "accusation",
     "antisemit",
     "racist",
-    "assault",
     "misconduct",
-    "scandal",
     "lawsuit",
-    "legal issues",
-    "legal problems",
 ];
+/// Words that turn a charge after them into a cause: "Campaign against racist
+/// policing".
+const OPPOSED: [&str; 5] = ["anti", "against", "opposition", "opposing", "fighting"];
 
 pub struct Wikipedia;
 
@@ -89,8 +88,7 @@ fn article(extract: &str, source: &str, url: Option<&str>, revised: Option<&str>
     let mut controversies = Vec::new();
     let mut included = 0;
     for (i, section) in sections.iter().enumerate() {
-        let heading = section.heading.to_lowercase();
-        if i < included || !CONTROVERSIES.iter().any(|word| heading.contains(word)) {
+        if i < included || !controversial(section.heading) {
             continue;
         }
         // The section's own text, then that of the sections inside it.
@@ -125,6 +123,31 @@ fn article(extract: &str, source: &str, url: Option<&str>, revised: Option<&str>
         controversies,
         ..Found::default()
     })
+}
+
+/// Whether a heading says its section is about a controversy. Missing one is
+/// better than calling something else one.
+fn controversial(heading: &str) -> bool {
+    let heading = heading.to_lowercase();
+    if heading.contains("controvers") {
+        return true;
+    }
+    // A chapter of a career, "2009–2012: Third album, lawsuit and tour", is
+    // mostly about the rest of what it lists.
+    if heading.starts_with(|c: char| c.is_ascii_digit()) {
+        return false;
+    }
+    if heading.contains("legal issues") || heading.contains("legal problems") {
+        return true;
+    }
+    let words: Vec<&str> = super::words(&heading).collect();
+    words
+        .iter()
+        .position(|word| CHARGES.iter().any(|charge| word.starts_with(charge)))
+        .is_some_and(|at| {
+            !words[..at].iter().any(|word| OPPOSED.contains(word))
+                && !words[at..].iter().any(|word| word.starts_with("activis"))
+        })
 }
 
 struct Section<'a> {
@@ -182,12 +205,28 @@ mod tests {
     }
 
     #[test]
-    fn a_controversy_need_not_be_called_one() {
-        let source = "A rapper.\n== Public image ==\nTall.\n=== Antisemitism ===\nHe said it.\n== Politics ==\nHe ran.\n== Legal issues ==\nHe was sued.";
-        let url = "https://en.wikipedia.org/wiki/X";
-        let found = article(source, "", Some(url), None).expect("an article");
-        let headings: Vec<_> = found.controversies.iter().map(|c| &c.heading).collect();
-        assert_eq!(headings, ["Antisemitism", "Legal issues"]);
+    fn a_heading_names_a_controversy_only_where_it_is_the_artists_own() {
+        for heading in [
+            "Controversies",
+            "Legal issues",
+            "Antisemitism and Nazism",
+            "Abuse allegations",
+            "Allegations against Smith",
+            "Racist comments",
+        ] {
+            assert!(controversial(heading), "{heading}");
+        }
+        for heading in [
+            "Politics",
+            "Public image",
+            "Anti-racist activism",
+            "Campaign against antisemitism",
+            "Scandal",
+            "Assault and recovery",
+            "2009–2012: Third album, lawsuit and world tour",
+        ] {
+            assert!(!controversial(heading), "{heading}");
+        }
     }
 
     #[test]

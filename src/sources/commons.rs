@@ -5,7 +5,7 @@
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 
-use super::{Answers, Source, Subject, filled, plain, wikimedia};
+use super::{Answers, Source, Subject, filled, plain, wikimedia, words};
 use crate::model::{Found, Image, ImageKind, Kind};
 use crate::net::Net;
 
@@ -106,13 +106,18 @@ fn photographic(page: &Value) -> bool {
     )
 }
 
-/// Whether the file's name holds the category's, less any `(band)` after it. A
-/// file called something else is more often of a stage, a plaque or a sleeve.
+/// Whether the file's name holds the words of the category's, less any `(band)`
+/// after it. A file called something else is more often of a stage, a plaque or
+/// a sleeve.
 fn named_after(page: &Value, category: &str) -> bool {
     let artist = category.split(" (").next().unwrap_or(category);
-    page["title"]
-        .as_str()
-        .is_some_and(|title| title.to_lowercase().contains(&artist.to_lowercase()))
+    let (artist, title) = (
+        artist.to_lowercase(),
+        page["title"].as_str().unwrap_or_default().to_lowercase(),
+    );
+    let artist: Vec<&str> = words(&artist).collect();
+    let title: Vec<&str> = words(&title).collect();
+    !artist.is_empty() && title.windows(artist.len()).any(|run| run == artist)
 }
 
 /// `logo` is the file Wikidata says is one. Any other drawing in a category
@@ -203,10 +208,9 @@ mod tests {
         assert!(photographic(&file("File:Low.jpg", "image/jpeg")));
         let live = file("File:low live 2011.jpg", "image/jpeg");
         assert!(named_after(&live, "Low (band)"));
-        assert!(!named_after(
-            &file("File:Stage.jpg", "image/jpeg"),
-            "Low (band)"
-        ));
+        let stage = file("File:Yellow stage.jpg", "image/jpeg");
+        assert!(!named_after(&stage, "Low (band)"));
+        assert!(!named_after(&stage, "!!!"));
     }
 
     #[test]
