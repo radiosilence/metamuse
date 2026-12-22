@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use super::*;
-use crate::lookup::tests::{RADIOHEAD, Test};
+use crate::lookup::tests::{OK_COMPUTER, RADIOHEAD, Test};
 
 fn app(test: &Test) -> Router {
     keyed(test, None)
@@ -211,4 +211,42 @@ async fn changes_are_never_cached_even_beside_an_answer_that_may_be() {
     let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
     let response = app(&test).oneshot(request).await.unwrap();
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+}
+
+#[tokio::test]
+async fn an_album_is_listed_by_the_most_exact_thing_it_was_sent_with_and_then_by_its_id() {
+    const RELEASE: &str = "0b6b4ba0-d36f-47bd-b4ea-6a5b91842d29";
+    for (group, by_release) in [(OK_COMPUTER, false), ("not an id", true)] {
+        let test = Test::stocked().await;
+        test.sources.on(
+            &format!("musicbrainz.org/ws/2/release/{RELEASE}"),
+            json!({"release-group": {"id": OK_COMPUTER, "title": "OK Computer"}}),
+        );
+        let query = format!(
+            "{{ albums(waitMs: 9000, refs: [{{releaseGroupMbid: \"{group}\", \
+                 releaseMbid: \"{RELEASE}\", artist: \"Radiohead\", title: \"OK Computer\"}}]) \
+                 {{ album {{ releaseGroupMbid }} }} }}"
+        );
+        let start = test.service.changes(None, 1).await.unwrap().unwrap();
+        let ask = |query: String| {
+            let request = posted("/graphql", &json!({ "query": query }));
+            let app = app(&test);
+            async move { body(app.oneshot(request).await.unwrap()).await }
+        };
+        let answer = ask(query).await;
+        let id = &answer["data"]["albums"][0]["album"]["releaseGroupMbid"];
+        assert_eq!(id, OK_COMPUTER);
+        let listed = ask(format!(
+            "{{ changes(after: \"{}\") \
+                 {{ changed {{ mbid asked {{ artist title releaseMbid }} }} }} }}",
+            start.position
+        ));
+        let mut expected = vec![json!({"mbid": OK_COMPUTER, "asked": null})];
+        if by_release {
+            let asked = json!({"artist": null, "title": null, "releaseMbid": RELEASE});
+            expected.insert(0, json!({"mbid": null, "asked": asked}));
+        }
+        let listed = listed.await["data"]["changes"]["changed"].clone();
+        assert_eq!(listed, json!(expected));
+    }
 }
