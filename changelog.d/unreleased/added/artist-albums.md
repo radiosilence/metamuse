@@ -1,0 +1,1 @@
+- **An artist's name can be asked about with their records.** `albums` on an artist's ref takes up to three titles, which decide between artists who share the name.

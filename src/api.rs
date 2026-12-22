@@ -24,6 +24,9 @@ const MAX_WAIT: Duration = Duration::from_secs(10);
 /// In characters. The longest album titles come to about 450, and a longer
 /// search would not fit in an address.
 const MAX_NAME: usize = 500;
+/// Albums used to tell who an artist's name means. Each may be another search,
+/// at a source that allows one a second.
+const MAX_ALBUMS: usize = 3;
 /// Introspection by the usual tools nests 13 deep; a lookup nests 5.
 const MAX_DEPTH: usize = 15;
 /// Each ref costs one, and each field one, so this is several full queries.
@@ -78,6 +81,10 @@ pub fn prepare(request: Request, caller: Caller) -> (Request, Freshness) {
 struct ArtistRef {
     mbid: Option<ID>,
     name: Option<String>,
+    /// Titles of records by them, which tell apart artists of one name. The
+    /// first three are used, so put the most distinctive first.
+    #[graphql(default)]
+    albums: Vec<String>,
 }
 
 /// An album, by the most exact thing known: its release group's id, a
@@ -199,8 +206,16 @@ impl Query {
                     mbid,
                 });
             }
-            let name = name(r.name)?;
-            Ok(name.map_or(Ask::Nothing, |name| Ask::Words(Words::Artist { name })))
+            let Some(artist) = name(r.name)? else {
+                return Ok(Ask::Nothing);
+            };
+            let albums = r.albums.into_iter().map(|title| name(Some(title)));
+            let albums = albums
+                .filter_map(Result::transpose)
+                .take(MAX_ALBUMS)
+                .collect::<Result<_>>()?;
+            let name = artist;
+            Ok(Ask::Words(Words::Artist { name, albums }))
         });
         let answers = lookup(ctx, asks.collect::<Result<_>>()?, wait_ms).await?;
         Ok(answers

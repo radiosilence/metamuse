@@ -72,7 +72,11 @@ A lookup returns what is known at once. `status` says how complete that is:
 
 `waitMs`, up to 10,000, holds the answer until it is complete or the time is up. Old data is served while its replacement is fetched. A request for up to 8 things goes ahead of larger ones, which are taken for a library being synced.
 
-A MusicBrainz id is the surest way to ask. A name must match exactly, apart from case, accents and punctuation, because text about the wrong artist is worse than none.
+A MusicBrainz id is the surest way to ask. A name must match exactly, apart from case, accents and punctuation, because text about the wrong artist is worse than none. Sixteen artists are called Low, so with an artist's name give the titles of up to three of their records, which decide between them:
+
+```graphql
+{ artists(refs: [{ name: "Low", albums: ["Things We Lost in the Fire"] }]) { status artist { mbid name } } }
+```
 
 Over GET, a complete answer carries an `ETag` and a `Cache-Control` that runs until the data in it expires, for a day at most. An incomplete one is `no-store`.
 

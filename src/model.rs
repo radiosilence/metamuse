@@ -197,9 +197,19 @@ pub struct Link {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Query {
-    Artist { name: String },
-    Album { artist: String, title: String },
-    Release { mbid: String },
+    Artist {
+        name: String,
+        /// Titles the caller holds by them, to tell apart artists of one name.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        albums: Vec<String>,
+    },
+    Album {
+        artist: String,
+        title: String,
+    },
+    Release {
+        mbid: String,
+    },
 }
 
 impl Query {
@@ -219,8 +229,14 @@ impl Query {
             words.join(" ").nfc().collect::<String>().to_lowercase()
         };
         match self {
-            Self::Artist { name } => format!("artist/{}", even(name)),
             // No name holds a line break once its spacing is evened out.
+            Self::Artist { name, albums } => {
+                let mut albums: Vec<String> = albums.iter().map(|a| even(a)).collect();
+                albums.sort();
+                albums.dedup();
+                albums.insert(0, even(name));
+                format!("artist/{}", albums.join("\n"))
+            }
             Self::Album { artist, title } => format!("album/{}\n{}", even(artist), even(title)),
             Self::Release { mbid } => format!("release/{mbid}"),
         }
@@ -291,6 +307,18 @@ mod tests {
         assert_ne!(fold("パパ"), fold("ハハ"));
         assert_ne!(fold("कि"), fold("की"));
         assert_eq!(fold("パパ"), fold("\u{ff8a}\u{ff9f}\u{ff8a}\u{ff9f}"));
+    }
+
+    #[test]
+    fn an_artists_key_tells_albums_apart_but_not_their_order() {
+        let key = |albums: &[&str]| {
+            let albums = albums.iter().map(|a| a.to_string()).collect();
+            let name = "Low".into();
+            Query::Artist { name, albums }.key()
+        };
+        assert_eq!(key(&[]), "artist/low");
+        assert_eq!(key(&["Trust", "HEY  What"]), key(&["hey what", "Trust"]));
+        assert_ne!(key(&["Trust"]), key(&[]));
     }
 
     #[test]

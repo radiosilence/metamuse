@@ -194,6 +194,7 @@ struct Credit {
 
 #[derive(Deserialize)]
 struct CreditedArtist {
+    id: String,
     name: String,
 }
 
@@ -213,7 +214,19 @@ struct ReleaseGroup {
 /// text about another artist of a similar name is worse than none.
 pub async fn resolve(net: &Net, query: &Query) -> Result<Resolution, FetchError> {
     match query {
-        Query::Artist { name } => {
+        Query::Artist { name, albums } => {
+            for title in albums {
+                let chosen = search(
+                    net,
+                    "/ws/2/release-group",
+                    &record(name, title),
+                    |hits, all| choose_by_album(name, title, hits, all),
+                )
+                .await?;
+                if matches!(chosen, Resolution::Found { .. }) {
+                    return Ok(chosen);
+                }
+            }
             let phrase = phrase(name);
             let lucene = format!("artist:{phrase} OR alias:{phrase}");
             search(net, "/ws/2/artist", &lucene, |hits, all| {
@@ -222,14 +235,12 @@ pub async fn resolve(net: &Net, query: &Query) -> Result<Resolution, FetchError>
             .await
         }
         Query::Album { artist, title } => {
-            // `artist` is the credit as printed on the record, which can be
-            // spelt unlike the name of the artist it credits.
-            let (title_phrase, by) = (phrase(title), phrase(artist));
-            let lucene =
-                format!("releasegroup:{title_phrase} AND (artist:{by} OR artistname:{by})");
-            search(net, "/ws/2/release-group", &lucene, |hits, all| {
-                choose_album(artist, title, hits, all)
-            })
+            search(
+                net,
+                "/ws/2/release-group",
+                &record(artist, title),
+                |hits, all| choose_album(artist, title, hits, all),
+            )
             .await
         }
         Query::Release { mbid } => {
@@ -285,6 +296,35 @@ async fn search<T: DeserializeOwned>(
 /// end the quotation.
 fn phrase(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// The search for a record. `artist` is the credit as printed on it, which can
+/// be spelt unlike the name of the artist it credits.
+fn record(artist: &str, title: &str) -> String {
+    let (title, by) = (phrase(title), phrase(artist));
+    format!("releasegroup:{title} AND (artist:{by} OR artistname:{by})")
+}
+
+/// The artist called `name` with a record called `title`.
+fn choose_by_album(name: &str, title: &str, hits: &[AlbumHit], all: bool) -> Resolution {
+    let (name, title) = (fold(name), fold(title));
+    let mut matches: Vec<Candidate> = Vec::new();
+    for hit in hits.iter().filter(|hit| fold(&hit.title) == title) {
+        for credit in &hit.credit {
+            let Some(artist) = &credit.artist else {
+                continue;
+            };
+            let named = fold(&credit.name) == name || fold(&artist.name) == name;
+            if named && matches.iter().all(|m| m.mbid != artist.id) {
+                matches.push(Candidate {
+                    mbid: artist.id.clone(),
+                    name: artist.name.clone(),
+                    disambiguation: None,
+                });
+            }
+        }
+    }
+    one(matches, all)
 }
 
 /// `all` says whether `hits` is everything the search found.
@@ -475,6 +515,29 @@ mod tests {
         ];
         let chosen = choose_album("Joni Mitchell", "Blue", &hits, true);
         assert_eq!(id(chosen).as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn a_record_tells_apart_artists_of_one_name() {
+        let by = |id: &str, title: &str| {
+            let mut hit = album("", title, "Low", "Album", &[]);
+            let (id, name) = (id.into(), "Low".into());
+            hit.credit[0].artist = Some(CreditedArtist { id, name });
+            hit
+        };
+        let hits = [
+            by("1", "Trust"),
+            by("1", "Trust"),
+            by("2", "Trust Me"),
+            by("1", "Live"),
+            by("2", "Live"),
+        ];
+        let chosen = |title| choose_by_album("Low", title, &hits, true);
+        assert_eq!(id(chosen("Trust")).as_deref(), Some("1"));
+        assert!(matches!(chosen("Live"), Resolution::Ambiguous(_)));
+        assert_eq!(chosen("Blue"), Resolution::Missing);
+        let elsewhere = choose_by_album("Lower", "Trust", &hits, true);
+        assert_eq!(elsewhere, Resolution::Missing);
     }
 
     #[test]
