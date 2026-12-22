@@ -1,6 +1,6 @@
 //! TheAudioDB: artist and album pictures made for media players, and the
-//! opening of its text on those without a Wikipedia article. It names no licence
-//! for that, and for the others it is mostly Wikipedia's.
+//! opening of its text on them. It names no licence for that, so a lookup
+//! leaves it out where there is a Wikipedia article.
 
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
@@ -51,10 +51,6 @@ impl Source for TheAudioDb {
         HOST
     }
 
-    fn needs(&self) -> &'static [&'static str] {
-        &["wikidata"]
-    }
-
     fn fetch<'a>(&'a self, net: &'a Net, subjects: &'a [Subject]) -> BoxFuture<'a, Answers> {
         Box::pin(async move {
             let mut answers = Vec::with_capacity(subjects.len());
@@ -71,9 +67,7 @@ impl Source for TheAudioDb {
                     .and_then(|r| r.into_iter().next());
                 answers.push(row.and_then(|row| {
                     let mut found = found(&row, &subject.mbid, pictures)?;
-                    if subject.ids.wikipedia.is_none() {
-                        found.texts.extend(text(&row, subject.kind));
-                    }
+                    found.texts.extend(text(&row, subject.kind));
                     (found != Found::default()).then_some(found)
                 }));
             }

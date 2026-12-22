@@ -153,12 +153,15 @@ impl Service {
             .await?;
         let mut work: Vec<Work> = held
             .iter()
-            .filter_map(|held| match held {
-                Held::Entity(Some(entity)) | Held::Ref(_, Some(entity)) => {
-                    Some(Work::RefreshEntity(entity.id))
-                }
-                Held::Ref(Some(r), None) => Some(Work::RefreshRef(r.id)),
-                Held::Entity(None) | Held::Ref(None, None) | Held::Nothing => None,
+            .flat_map(|held| {
+                let (r, entity) = match held {
+                    Held::Entity(entity) => (None, entity.as_ref()),
+                    Held::Ref(r, entity) => (r.as_ref(), entity.as_ref()),
+                    Held::Nothing => (None, None),
+                };
+                let r = r.map(|r| Work::RefreshRef(r.id));
+                r.into_iter()
+                    .chain(entity.map(|entity| Work::RefreshEntity(entity.id)))
             })
             .collect();
         self.allow(caller, &mut work);
@@ -366,12 +369,12 @@ impl Service {
         match held {
             Held::Nothing => false,
             Held::Entity(None) | Held::Ref(None, _) => true,
+            Held::Ref(Some(r), _) if r.expires_at == SUPERSEDED => true,
             Held::Entity(Some(entity)) | Held::Ref(_, Some(entity)) => {
                 self.outstanding(entity).next().is_some()
             }
             Held::Ref(Some(r), None) => match r.outcome {
                 None => true,
-                Some(_) if r.expires_at == SUPERSEDED => true,
                 Some(Outcome::Failed) => r.job.is_some() || r.expires_at <= at,
                 Some(_) => false,
             },
@@ -392,10 +395,13 @@ impl Service {
             candidates: Vec::new(),
             expires_at: None,
         };
+        let resolved_in = net::interval(musicbrainz::HOST) * (depth(RESOLVE) + 1);
         let resolving = || {
-            let queue = net::interval(musicbrainz::HOST) * (depth(RESOLVE) + 1);
-            plain(LookupStatus::Pending, Some(queue.clamp(SOONEST, LATEST)))
+            let retry_after = resolved_in.clamp(SOONEST, LATEST);
+            plain(LookupStatus::Pending, Some(retry_after))
         };
+        // The words may turn out to mean something else.
+        let doubted = matches!(&held, Held::Ref(Some(r), _) if r.expires_at == SUPERSEDED);
         match held {
             Held::Nothing => plain(LookupStatus::NotFound, None),
             Held::Entity(None) | Held::Ref(None, _) => resolving(),
@@ -423,6 +429,7 @@ impl Service {
                         let rounds = depth(source.name()) / source.batch() as u32 + 1;
                         net::interval(source.host()) * rounds
                     })
+                    .chain(doubted.then_some(resolved_in))
                     .min()
                     .map(|soonest| soonest.clamp(SOONEST, LATEST));
                 let expires_at = entity.facts.iter().map(|f| f.expires_at).min();
@@ -482,6 +489,10 @@ impl Service {
                     all.similar.push(artist);
                 }
             }
+        }
+        // What names no licence stands in for an article under one.
+        if all.texts.iter().any(|text| text.licence.is_some()) {
+            all.texts.retain(|text| text.licence.is_some());
         }
         let name = all.name.take().or(entity.name)?;
         Some(Known {

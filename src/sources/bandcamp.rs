@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use super::{Answers, Source, Subject, excerpt, musicbrainz};
 use crate::model::{Found, Kind, Text};
-use crate::net::Net;
+use crate::net::{FetchError, Net};
 
 const HOST: &str = "bandcamp.com";
 const NAME: &str = "Bandcamp";
@@ -87,7 +87,10 @@ impl Source for Bandcamp {
                 };
                 let html = net.page(HOST, artist, path).await?;
                 let url = format!("https://{artist}.{HOST}{path}");
-                answers.push(html.and_then(|html| found(&html, url)));
+                answers.push(match html {
+                    Some(html) => found(&html, url)?,
+                    None => None,
+                });
             }
             Ok(answers)
         })
@@ -123,12 +126,19 @@ fn address(url: &str) -> Option<(&str, &str)> {
     (named(artist) && named(slug)).then_some((artist, path))
 }
 
-fn found(html: &str, url: String) -> Option<Found> {
-    let (_, rest) = html.split_once("<script type=\"application/ld+json\">")?;
-    let (data, _) = rest.split_once("</script>")?;
-    let page: Page = serde_json::from_str(data).ok()?;
-    let text = excerpt(&page.description?, EXCERPT);
-    (text.chars().count() >= SHORTEST).then(|| Found {
+/// Every record's page describes itself, so one that does not is something else
+/// served in its place.
+fn found(html: &str, url: String) -> Result<Option<Found>, FetchError> {
+    let page: Page = html
+        .split_once("<script type=\"application/ld+json\">")
+        .and_then(|(_, rest)| rest.split_once("</script>"))
+        .and_then(|(data, _)| serde_json::from_str(data).ok())
+        .ok_or_else(|| FetchError::Unreadable {
+            host: HOST.into(),
+            reason: "the page does not describe a record".into(),
+        })?;
+    let text = excerpt(&page.description.unwrap_or_default(), EXCERPT);
+    Ok((text.chars().count() >= SHORTEST).then(|| Found {
         texts: vec![Text {
             text,
             source: NAME.into(),
@@ -136,7 +146,7 @@ fn found(html: &str, url: String) -> Option<Found> {
             licence: None,
         }],
         ..Found::default()
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -184,12 +194,12 @@ mod tests {
                 serde_json::json!({"@type": "MusicAlbum", "description": notes})
             )
         };
-        let read = |notes: &str| found(&html(notes), "u".into());
+        let read = |notes: &str| found(&html(notes), "u".into()).unwrap();
         let long = read(&"Recorded in a barn.\r\n\r\n".repeat(60)).expect("notes");
         let text = &long.texts[0].text;
         assert!(text.starts_with("Recorded in a barn. Recorded"), "{text}");
         assert!(text.ends_with('…') && text.chars().count() <= EXCERPT + 1);
         assert_eq!(read("Out now!"), None);
-        assert_eq!(found("<html></html>", "u".into()), None);
+        assert!(found("<html></html>", "u".into()).is_err());
     }
 }

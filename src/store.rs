@@ -304,10 +304,12 @@ pub fn reference(conn: &Connection, key: &str) -> Result<Option<Ref>> {
 }
 
 /// Supersedes whatever earlier revisions of the sources, or of the resolver,
-/// said. Run once, before anything is asked.
+/// said, and what was said by sources that went by it. An older build puts its
+/// own revision back, so that what it says is superseded in turn. Run once,
+/// before anything is asked.
 pub fn revise(tx: &Transaction<'_>, sources: &[Arc<dyn Source>], resolver: i64) -> Result<()> {
-    let sources = sources.iter().map(|s| (s.name(), s.revision()));
-    for (source, revision) in sources.chain([(RESOLVE, resolver)]) {
+    let revisions = sources.iter().map(|s| (s.name(), s.revision()));
+    for (source, revision) in revisions.chain([(RESOLVE, resolver)]) {
         let held: i64 = tx
             .query_row(
                 "SELECT revision FROM revisions WHERE source = ?1",
@@ -316,16 +318,21 @@ pub fn revise(tx: &Transaction<'_>, sources: &[Arc<dyn Source>], resolver: i64) 
             )
             .optional()?
             .unwrap_or(1);
-        if held >= revision {
+        if held == revision {
             continue;
         }
-        if source == RESOLVE {
+        if held < revision && source == RESOLVE {
             tx.execute("UPDATE refs SET expires_at = ?1", [SUPERSEDED])?;
-        } else {
-            tx.execute(
-                "UPDATE facts SET expires_at = ?2 WHERE source = ?1",
-                params![source, SUPERSEDED],
-            )?;
+        } else if held < revision {
+            let affected = sources
+                .iter()
+                .filter(|s| s.name() == source || s.needs().contains(&source));
+            for affected in affected {
+                tx.execute(
+                    "UPDATE facts SET expires_at = ?2 WHERE source = ?1",
+                    params![affected.name(), SUPERSEDED],
+                )?;
+            }
         }
         tx.execute(
             "INSERT INTO revisions (source, revision) VALUES (?1, ?2)
@@ -354,8 +361,8 @@ pub enum Work {
     /// Marks an entity or ref as still wanted, so it is not evicted.
     TouchEntity(i64),
     TouchRef(i64),
-    /// Supersedes what is known of an entity, or a ref that led nowhere, but
-    /// for what was asked too lately to have changed.
+    /// Supersedes what is known of an entity, or where a ref leads, but for
+    /// what was asked too lately to have changed.
     RefreshEntity(i64),
     RefreshRef(i64),
 }
@@ -439,7 +446,7 @@ pub fn queue(
             }
             Work::RefreshRef(id) => {
                 tx.prepare_cached(
-                    "UPDATE refs SET expires_at = ?2 WHERE id = ?1 AND outcome <> 'found'
+                    "UPDATE refs SET expires_at = ?2 WHERE id = ?1 AND outcome IS NOT NULL
                        AND coalesce(resolved_at, 0) < ?3",
                 )?
                 .execute([*id, SUPERSEDED, now - REFRESHABLE_AFTER])?;
@@ -891,6 +898,60 @@ mod tests {
         test.answer("theaudiodb", None, 2);
         revise(&mut test);
         assert_ne!(expiry(&test, "theaudiodb"), SUPERSEDED);
+    }
+
+    /// Wikidata, with a revision of the test's choosing.
+    struct Wikidata(i64);
+
+    impl Source for Wikidata {
+        fn name(&self) -> &'static str {
+            "wikidata"
+        }
+
+        fn revision(&self) -> i64 {
+            self.0
+        }
+
+        fn host(&self) -> &'static str {
+            "www.wikidata.org"
+        }
+
+        fn fetch<'a>(
+            &'a self,
+            _: &'a crate::net::Net,
+            _: &'a [Subject],
+        ) -> futures_util::future::BoxFuture<'a, crate::sources::Answers> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    #[test]
+    fn a_revision_reaches_what_went_by_it_and_returns_after_a_rollback() {
+        let mut test = Test::new();
+        test.ask(Kind::Artist, RADIOHEAD, INTERACTIVE, LIMITS, 1);
+        let answered = ["wikidata", "wikipedia", "musicbrainz"];
+        let mut superseded_by = |revision: i64| -> Vec<String> {
+            for source in answered {
+                test.answer(source, None, 1);
+            }
+            let mut sources = registry();
+            sources.retain(|s| s.name() != "wikidata");
+            sources.push(Arc::new(Wikidata(revision)));
+            let tx = write(&mut test.conn).unwrap();
+            revise(&tx, &sources, 1).unwrap();
+            tx.commit().unwrap();
+            let facts = test.radiohead().facts.into_iter();
+            let mut names: Vec<String> = facts
+                .filter(|f| f.expires_at == SUPERSEDED && answered.contains(&&*f.source))
+                .map(|f| f.source)
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(superseded_by(2), ["wikidata", "wikipedia"]);
+        assert!(superseded_by(2).is_empty());
+        assert!(superseded_by(1).is_empty());
+        assert_eq!(superseded_by(2), ["wikidata", "wikipedia"]);
     }
 
     #[test]

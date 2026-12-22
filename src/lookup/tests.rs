@@ -377,6 +377,61 @@ async fn a_refresh_looks_again_for_a_name_that_led_nowhere() {
     assert_eq!(found.status, LookupStatus::Ready);
 }
 
+#[tokio::test]
+async fn a_refresh_looks_again_for_a_name_that_led_to_the_wrong_artist() {
+    let test = Test::stocked().await;
+    let first = test.one(named("Radiohead"), LONG).await;
+    assert_eq!(first.status, LookupStatus::Ready);
+    let other = "11111111-71a5-4011-9441-d0b5e4122711";
+    test.sources.on(
+        "musicbrainz.org/ws/2/artist",
+        json!({"count": 1, "artists": [{"id": other, "name": "Radiohead"}]}),
+    );
+    a_day_later(&test).await;
+    let asks = [named("Radiohead")];
+    test.service.refresh(&asks, Caller::local()).await.unwrap();
+    let doubted = test.one(named("Radiohead"), Duration::ZERO).await;
+    assert_eq!(doubted.status, LookupStatus::Partial);
+    let found = test.one(named("Radiohead"), LONG).await;
+    assert_eq!(found.found.expect("known").mbid, other);
+}
+
+#[tokio::test]
+async fn text_under_no_licence_gives_way_to_an_article() {
+    let test = Test::stocked().await;
+    test.sources.on(
+        "www.theaudiodb.com/api/v1/json/123/artist-mb.php",
+        json!({"artists": [{"idArtist": "1", "strMusicBrainzID": RADIOHEAD,
+                            "strBiographyEN": "A band."}]}),
+    );
+    let sources = |answer: Answer| -> Vec<String> {
+        let texts = answer.found.expect("known").all.texts;
+        texts.into_iter().map(|text| text.source).collect()
+    };
+    let without = test.one(radiohead(), LONG).await;
+    assert_eq!(sources(without), ["TheAudioDB"]);
+
+    test.sources.on(
+        "www.wikidata.org/w/api.php",
+        json!({"query": {"search": [{"title": "Q1"}]}, "entities": {"Q1": {
+            "sitelinks": {"enwiki": {"title": "Radiohead"}},
+            "claims": {"P434": [{"mainsnak": {"datavalue": {"value": RADIOHEAD}}}]}
+        }}}),
+    );
+    test.sources.on(
+        "en.wikipedia.org/w/api.php",
+        json!({"query": {"pages": [{
+            "extract": "Radiohead are an English rock band formed in Abingdon, Oxfordshire, in 1985.",
+            "fullurl": "https://en.wikipedia.org/wiki/Radiohead"
+        }]}}),
+    );
+    a_day_later(&test).await;
+    let asks = [radiohead()];
+    test.service.refresh(&asks, Caller::local()).await.unwrap();
+    let with = test.one(radiohead(), LONG).await;
+    assert_eq!(sources(with), ["Wikipedia"]);
+}
+
 #[test]
 fn one_household_is_one_caller() {
     let caller = |a: &str| Caller::new(a.parse().unwrap());

@@ -311,6 +311,10 @@ async fn lookup(
         async_graphql::Error::new("the lookup failed; try again")
     })?;
     let freshness = ctx.data::<Freshness>()?;
+    if refresh {
+        // Asked for again, it has to reach us.
+        freshness.note(None);
+    }
     for answer in &answers {
         freshness.note(answer.expires_at);
     }
