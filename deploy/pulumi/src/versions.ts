@@ -3,7 +3,7 @@
  * own. They ship together, so one number says exactly which build a pin gets.
  * CI refuses a build where `Cargo.toml`, `package.json` and this disagree.
  */
-export const APP_VERSION = "0.6.1";
+export const APP_VERSION = "0.7.0";
 
 export const VERSIONS = {
   metamuse: `ghcr.io/radiosilence/metamuse:v${APP_VERSION}`,

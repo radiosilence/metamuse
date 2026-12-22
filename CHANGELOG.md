@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.0
+
+### Added
+
+- **Album artists.** An album's `artists` are those it is credited to, each with the MusicBrainz id, the name as printed and the words that join it to the next.
+- **What is held improves while nobody asks.** `serve` now sends requests of its own accord. Once nobody has asked a source for 30 seconds, it brings the artists and albums asked for in the last 90 days up to date, then fetches the other albums and EPs of those artists. It keeps to a quarter of each source's pace, gives way to any lookup, and never makes a full table drop anything. `IDLE_PERCENT=0`, or `idlePercent: 0` in the Pulumi package, switches it off.
+
+### Fixed
+
+- **Sources that failed earlier.** A lookup of something a source could not answer about some hours ago is `PARTIAL` while the source is asked again, where it was `READY` without that source's part.
+- **Starting after an upgrade.** An upgrade that improves a source no longer rewrites everything that source has said before the service listens, which could take a minute on a full database. The Pulumi package gives a start ten minutes, for the versions that add an index.
+
 ## 0.6.1
 
 ### Fixed
