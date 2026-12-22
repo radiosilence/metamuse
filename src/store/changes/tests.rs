@@ -392,6 +392,37 @@ fn a_name_is_listed_by_its_words_when_it_comes_to_mean_something_else() {
 }
 
 #[test]
+fn an_id_that_only_a_search_gives_a_name_is_listed_with_it() {
+    let mut test = Test::new();
+    test.ask(Kind::Artist, RADIOHEAD, INTERACTIVE, LIMITS, 1);
+    for source in registry(None) {
+        if source.kinds().contains(&Kind::Artist) {
+            test.answer(source.name(), None, 1);
+        }
+    }
+    do_work(&mut test, Work::NewRef(low()));
+    let mut position = start(&test.conn);
+    let called = |name: &str| Resolution::Found {
+        mbid: RADIOHEAD.into(),
+        name: name.into(),
+    };
+    let id = (RADIOHEAD.to_string(), true);
+    look_up(&mut test, &called("Low"));
+    let both = [id.clone(), ("Low".into(), true)];
+    assert_eq!(follow(&test.conn, &mut position), both);
+    look_up(&mut test, &called("Low"));
+    assert!(follow(&test.conn, &mut position).is_empty());
+    look_up(&mut test, &called("Lo"));
+    assert_eq!(follow(&test.conn, &mut position), [id]);
+
+    // A source's name goes before it.
+    test.answer("musicbrainz", named("Radiohead"), 2);
+    position = start(&test.conn);
+    look_up(&mut test, &called("Low"));
+    assert!(follow(&test.conn, &mut position).is_empty());
+}
+
+#[test]
 fn what_has_made_way_is_not_listed() {
     let mut test = Test::new();
     let limits = Limits {

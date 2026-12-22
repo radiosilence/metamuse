@@ -1060,6 +1060,7 @@ pub fn resolved(
     let (outcome, entity_id, candidates, valid_for) = match resolution {
         Resolution::Found { mbid, name } => {
             let kind = job.subject.kind();
+            let held = entity(tx, kind, mbid)?;
             let id = add_entity(
                 tx,
                 kind,
@@ -1070,6 +1071,14 @@ pub fn resolved(
                 limits,
                 now,
             )?;
+            // An answer that no source names goes by this, and without it is none.
+            let renamed = held.is_some_and(|held| {
+                let mut found = held.facts.iter().filter_map(|f| f.found.as_ref());
+                held.name.as_ref() != Some(name) && found.all(|f| f.name.is_none())
+            });
+            if renamed {
+                changes::note(tx, sources, id, true, now)?;
+            }
             (Outcome::Found, Some(id), None, RESOLVED_FOR)
         }
         Resolution::Ambiguous(candidates) => (

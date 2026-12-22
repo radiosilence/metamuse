@@ -215,8 +215,8 @@ struct ChangedAnswer {
     /// else. Ask with them again whatever `finished` says: that gives the id
     /// under which later changes are listed.
     asked: Option<Asked>,
-    /// Whether every source has answered. If not, it is listed again once they
-    /// have.
+    /// Whether every source has answered. If not, it is mostly listed again once
+    /// they have, but ask about it every day until then.
     finished: bool,
 }
 
@@ -360,7 +360,8 @@ impl Query {
     /// you hold, then come back with it. A position is good for as long as the
     /// database. One it does not know, as after it was restored from a backup, is
     /// refused with the code `POSITION_UNKNOWN`: begin again. `first` is at most
-    /// 1000.
+    /// 1000. Some things it may never mention: the README says under Keeping a
+    /// copy what else to ask about, and how often.
     #[graphql(complexity = "usize::try_from(first).unwrap_or(0) / 10 + child_complexity")]
     async fn changes(
         &self,
