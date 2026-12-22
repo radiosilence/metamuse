@@ -72,6 +72,8 @@ A lookup returns what is known at once. `status` says how complete that is:
 
 `waitMs`, up to 10,000, holds the answer until it is complete or the time is up. Old data is served while its replacement is fetched. A request for up to 8 things goes ahead of larger ones, which are taken for a library being synced.
 
+`refresh: true` asks the sources again for anything they were not asked for in the last ten minutes. What is known is served as `PARTIAL` until they answer. An upgrade does the same for the sources it improves, so it needs no cache to be cleared.
+
 A MusicBrainz id is the surest way to ask. A name must match exactly, apart from case, accents and punctuation, because text about the wrong artist is worse than none. Sixteen artists are called Low, so with an artist's name give the titles of up to three of their records, which decide between them:
 
 ```graphql
@@ -89,7 +91,8 @@ Over GET, a complete answer carries an `ETag` and a `Cache-Control` that runs un
 | Wikipedia | Biographies and descriptions, controversy sections, and the scores in an album's table of reviews |
 | Wikimedia Commons | Photographs, with author and licence |
 | Cover Art Archive | Front covers |
-| TheAudioDB | Pictures, logos, banners and backgrounds |
+| Bandcamp | The start of the notes on an album's page, where it has no Wikipedia article |
+| TheAudioDB | Pictures, logos, banners and backgrounds, and the start of its text where there is no Wikipedia article |
 | ListenBrainz | Similar artists, with their ids |
 | Deezer | An artist's picture and related artists |
 | iTunes | Previews of an artist's music videos, as MP4 |
@@ -117,7 +120,7 @@ Adding a source is a file implementing `Source`, a line in `registry()` in `src/
 
 ## Security
 
-Anybody who can reach `BIND_ADDR` can use it, and `PUBLIC_BIND_ADDR` needs the key. Either way everything a caller drives is bounded: 100 refs, depth and complexity for each query, 5,000 new lookups an hour for each caller, 128 requests in flight, and the number of artists and albums kept. The hosts it asks are those listed in `src/net.rs`, and archive.org where the Cover Art Archive redirects to it; nothing a caller sends chooses one.
+Anybody who can reach `BIND_ADDR` can use it, and `PUBLIC_BIND_ADDR` needs the key. Either way everything a caller drives is bounded: 100 refs, depth and complexity for each query, 5,000 new or refreshed lookups an hour for each caller, 128 requests in flight, and the number of artists and albums kept. The hosts it asks are those listed in `src/net.rs`, archive.org where the Cover Art Archive redirects to it, and artists' own names under bandcamp.com, which come from MusicBrainz's links; nothing a caller sends chooses one.
 
 ## Licence
 

@@ -1,6 +1,7 @@
 //! Where the data comes from. Each API is one file implementing [`Source`]
 //! and one line in [`registry`].
 
+mod bandcamp;
 mod commons;
 mod cover_art;
 mod critiquebrainz;
@@ -41,6 +42,12 @@ pub trait Source: Send + Sync {
     /// Stored beside everything it said, so it never changes.
     fn name(&self) -> &'static str;
 
+    /// Raised when a change here would answer better. What earlier ones said,
+    /// absences included, is then served only until it has been asked again.
+    fn revision(&self) -> i64 {
+        1
+    }
+
     /// The host whose pace decides how long its queue takes.
     fn host(&self) -> &'static str;
 
@@ -74,6 +81,7 @@ pub fn registry() -> Vec<Arc<dyn Source>> {
         Arc::new(wikidata::Wikidata),
         Arc::new(wikipedia::Wikipedia),
         Arc::new(commons::Commons),
+        Arc::new(bandcamp::Bandcamp),
         Arc::new(cover_art::CoverArtArchive),
         Arc::new(theaudiodb::TheAudioDb),
         // Before Deezer, since its similar artists carry ids.

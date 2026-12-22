@@ -1,0 +1,1 @@
+- **Upgrades replace old answers.** When a source is improved, what it said before, absences included, is served as incomplete until it has been asked again.

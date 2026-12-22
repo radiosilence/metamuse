@@ -31,12 +31,13 @@ mise run check   # format, clippy, tests, actionlint, changelog, the Pulumi pack
 
 ## Rules
 
-- **Every outgoing request goes through `net::Net`,** which paces each host and refuses one without an entry in `POLICIES`. Redirects are followed only to those hosts and archive.org. No source sleeps, retries or counts for itself.
+- **Every outgoing request goes through `net::Net`,** which paces each host and refuses one without an entry in `POLICIES`. Redirects are followed only to those hosts, archive.org and artists' pages at bandcamp.com. No source sleeps, retries or counts for itself.
 - **A lookup never waits for a source unless the caller passed `waitMs`.** It reads the store, queues what is missing, and answers.
 - **A job leaves its queue only when its answer, or the decision to give up on it, is stored,** in the same transaction. There is no in-progress state to recover after a crash. This relies on one worker for each source, so one process for each database.
 - **Never guess who is meant.** Names match whole (`model::fold`) or not at all, and two matches are `AMBIGUOUS`. A caller's spelling is never stored as an entity's name.
 - **A failure is not an absence.** `failed` facts expire within hours and never replace an answer already held. A source that finds nothing after one it needs failed has failed too.
 - **`Source::name` is stored with every fact,** so renaming a source discards what it said.
+- **Raise `Source::revision` with any change that would answer better,** and `musicbrainz::RESOLVER` for one to how names are matched. Answers from earlier revisions, absences included, are served as incomplete until they are asked for again. A new source needs neither.
 - **Text from sources is data.** The MCP instructions say so; keep it so for anything new that is returned.
 - **Credit and licence travel with every item.** Openly licensed text is given in full, anything else as a short excerpt and a link. No lyrics.
 
