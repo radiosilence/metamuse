@@ -88,6 +88,24 @@ const CRIMES: [&str; 9] = [
     "rape",
     "sexual",
 ];
+/// How the words begin that a paragraph about a charge has in it.
+const CHARGED: [&str; 5] = ["alleg", "accus", "antisemit", "racis", "misconduct"];
+/// And those of one after it on what was answered or came of it, without which
+/// the charge would be told from one side.
+const ANSWERED: [&str; 12] = [
+    "acquit",
+    "apolog",
+    "charges",
+    "cleared",
+    "convict",
+    "defam",
+    "denial",
+    "denie",
+    "dismiss",
+    "investigat",
+    "settle",
+    "sued",
+];
 /// Words beside a charge that put it on somebody else: "Campaign against racist
 /// policing", "Allegations against a director".
 const OPPOSED: [&str; 5] = ["against", "opposition", "opposing", "fighting", "activis"];
@@ -105,7 +123,7 @@ impl Source for Wikipedia {
     }
 
     fn revision(&self) -> i64 {
-        5
+        6
     }
 
     fn host(&self) -> &'static str {
@@ -361,7 +379,32 @@ async fn elsewhere(net: &Net, page: &Value, held: &mut Vec<Controversy>) -> Resu
             }
         }
     }
+    if held.is_empty() {
+        held.extend(in_chapters(page));
+    }
     Ok(())
+}
+
+/// What the chapters of a career whose headings name a charge say of it, and
+/// nothing else from them.
+fn in_chapters(page: &Value) -> Vec<Controversy> {
+    let sections = sections(page["extract"].as_str().unwrap_or_default());
+    let charged = sections.iter().filter(|section| {
+        let heading = section.heading.to_lowercase();
+        chapter(&heading) && begins(&heading, &CHARGES) && !opposed(&heading)
+    });
+    let told = charged.filter_map(|section| {
+        let mut paragraphs: Vec<&str> = Vec::new();
+        for paragraph in section.text.lines() {
+            let lower = paragraph.to_lowercase();
+            if begins(&lower, &CHARGED) || (!paragraphs.is_empty() && begins(&lower, &ANSWERED)) {
+                paragraphs.push(paragraph);
+            }
+        }
+        let anchor = format!("#{}", section.heading.replace(' ', "_"));
+        controversy(page, section.heading, paragraphs.join("\n"), &anchor)
+    });
+    told.collect()
 }
 
 /// The articles named in notes on one side of the artist, in order.
@@ -489,8 +532,7 @@ fn controversial(heading: &str, above: &[&str]) -> bool {
     if chapter(&heading) {
         return false;
     }
-    // "Anti" is whole, since "antisemitism" begins with it.
-    let opposed = begins(&heading, &OPPOSED) || words(&heading).any(|word| word == "anti");
+    let opposed = opposed(&heading);
     let killed = above
         .iter()
         .any(|heading| begins(&heading.to_lowercase(), &VICTIM));
@@ -510,6 +552,12 @@ fn controversial(heading: &str, above: &[&str]) -> bool {
         1 | 2 if items.iter().any(|item| dispute(item)) => true,
         _ => items.iter().all(|item| dispute(item) || ruling(item)),
     }
+}
+
+/// Whether what a heading names is held against somebody else.
+fn opposed(heading: &str) -> bool {
+    // "Anti" is whole, since "antisemitism" begins with it.
+    begins(heading, &OPPOSED) || words(heading).any(|word| word == "anti")
 }
 
 fn begins(text: &str, starts: &[&str]) -> bool {
@@ -739,6 +787,38 @@ mod tests {
         }
         assert!(!controversial("Murder conviction", &["Death", "Trial"]));
         assert!(controversial("Murder conviction", &["Later life"]));
+    }
+
+    #[test]
+    fn a_chapter_that_names_a_charge_gives_what_it_says_of_it() {
+        let chapter = "A record was planned.\nCat alleged that Dan had hurt her.\n\
+                       The tour was cancelled.\nDan denied it, and sued her.\nThey rested.";
+        let read = |heading: &str| {
+            in_chapters(&page("Band", &format!("Two.\n== {heading} ==\n{chapter}")))
+        };
+        let found = read("2017: Fifth album, allegations from Cat and cancelled dates");
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].text,
+            "Cat alleged that Dan had hurt her.\nDan denied it, and sued her."
+        );
+        assert!(
+            found[0]
+                .url
+                .ends_with("#2017:_Fifth_album,_allegations_from_Cat_and_cancelled_dates")
+        );
+        for heading in [
+            "2017: Fifth album and cancelled dates",
+            "2017: Allegations against a promoter",
+            "2017–2018: Lawsuit and tour",
+        ] {
+            assert!(read(heading).is_empty(), "{heading}");
+        }
+        let quiet = page(
+            "Band",
+            "Two.\n== 2017: Allegations and tour ==\nThey toured.",
+        );
+        assert!(in_chapters(&quiet).is_empty());
     }
 
     #[test]

@@ -147,7 +147,7 @@ The comparison is of what each source says, so an answer is now and then listed 
 
 A biography from Wikipedia is the opening of the artist's article. Where that is under 300 characters, as it often is for little-known bands, the prose of the sections after it is added until it no longer is, to the end of a section or about 1,500 characters.
 
-A controversy is a section of the artist's Wikipedia article, or the opening of an article of its own, under Wikipedia's heading. It is included only where that heading says what it is: a chapter of a career that mentions one among other things is left out, so an artist without any here may still have had some.
+A controversy is a section of the artist's Wikipedia article, or the opening of an article of its own, under Wikipedia's heading. It is included only where that heading says what it is: a chapter of a career that mentions one among other things is left out, so an artist without any here may still have had some. Where nothing else is found and a chapter's heading names a charge, as in "2017: Fifth album, allegations and cancelled dates", its paragraphs on the charge and on what was answered are given alone.
 
 A review's `excerpt` is a few of its own words, for or against. Those of the reviews that Wikipedia lists are quotations from its account of a record's reception. One is included only where its sentence names no other critic or publication and cites the same review as the score, so most reviews have none. For five publications the review's own page is read instead, as far as its `robots.txt` allows: `excerpt` is then how the page describes the review, or how the review begins, a sentence or two at most. Sites that refuse automated requests are left alone.
 
