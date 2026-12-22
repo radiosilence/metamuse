@@ -29,7 +29,9 @@ fn checked(net: &Net, host: &str, body: Option<Value>) -> Result<Value, FetchErr
     };
     let reason = error["info"].as_str().unwrap_or("unexplained").to_string();
     Err(match error["code"].as_str() {
-        Some("maxlag" | "ratelimited" | "readonly") => net.refused(host, reason),
+        Some("maxlag" | "ratelimited" | "readonly" | "cirrussearch-too-busy-error") => {
+            net.refused(host, reason)
+        }
         Some(code) if code.starts_with("internal_api_error") => net.refused(host, reason),
         _ => FetchError::Rejected {
             host: host.to_string(),

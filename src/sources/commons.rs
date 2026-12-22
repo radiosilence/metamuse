@@ -1,11 +1,18 @@
 //! Wikimedia Commons: photographs of an artist, each with its author and
-//! licence. The photograph and logo Wikidata chose come first, then those of
-//! the artist's category, the files named after the artist before the others.
+//! licence. The photograph and logo Wikidata chose come first, then the files
+//! whose structured data says that they depict the artist.
+//!
+//! The files directly in an artist's category are asked for only where few are
+//! said to depict them. Commons sorts a large category into smaller ones, which
+//! leaves tickets, houses and fan art behind; a small one is mostly concert
+//! photographs that nobody has described yet.
+
+use std::collections::HashMap;
 
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 
-use super::{Answers, Source, Subject, filled, plain, wikimedia, words};
+use super::{Answers, Source, Subject, bare, filled, holds, plain, wikimedia};
 use crate::model::{Found, Image, ImageKind, Kind};
 use crate::net::Net;
 
@@ -16,12 +23,56 @@ const THUMBNAIL: &str = "960";
 /// A photograph narrower or shorter than this is not worth showing.
 const MIN_SIDE: i64 = 300;
 const MAX_IMAGES: usize = 20;
+/// With this many photographs said to be of the artist, the category is not read.
+const ENOUGH: usize = 5;
+/// A picture of more things than this is a collage, a poster or a mistake.
+const MAX_DEPICTED: usize = 5;
+/// Properties in a file's structured data. The second is copied from what the
+/// camera recorded, so a scan or a design is without it.
+const DEPICTS: &str = "P180";
+const EXPOSURE: &str = "P6757";
+/// Words in the title or categories of what is also said to depict an artist: a
+/// likeness, a place, or a design too plain for copyright, as a record's label
+/// is and no photograph can be. Plural where the singular is also a venue.
+const NOT_IN_PERSON: [&str; 27] = [
+    "poster",
+    "posters",
+    "statue",
+    "statues",
+    "sculpture",
+    "sculptures",
+    "mural",
+    "murals",
+    "graffiti",
+    "drawing",
+    "drawings",
+    "painting",
+    "paintings",
+    "plaque",
+    "plaques",
+    "cover",
+    "covers",
+    "in art",
+    "street art",
+    "works of art",
+    "tickets",
+    "houses",
+    "hotels",
+    "streets",
+    "ineligible",
+    "textlogo",
+    "trademark",
+];
 
 pub struct Commons;
 
 impl Source for Commons {
     fn name(&self) -> &'static str {
         "commons"
+    }
+
+    fn revision(&self) -> i64 {
+        2
     }
 
     fn host(&self) -> &'static str {
@@ -55,20 +106,41 @@ impl Source for Commons {
                     // The API answers in its own order.
                     images.sort_by_key(|i| i.kind == ImageKind::Logo);
                 }
-                if let Some(category) = &ids.commons_category {
+                let category = ids.commons_category.as_deref();
+                let name = category.or(ids.wikipedia.as_deref()).unwrap_or_default();
+                let mut pages = Vec::new();
+                if let Some(item) = &ids.wikidata {
+                    let query = [
+                        ("generator", "search"),
+                        (
+                            "gsrsearch",
+                            &*format!("filetype:bitmap haswbstatement:{DEPICTS}={item}"),
+                        ),
+                        ("gsrnamespace", "6"),
+                        ("gsrlimit", "50"),
+                    ];
+                    pages = files(net, &query).await?;
+                    pages.retain(|p| depicts(p, item, name) && image(p, logo).is_some());
+                }
+                if let Some(category) = category
+                    && pages.len() < ENOUGH
+                {
                     let query = [
                         ("generator", "categorymembers"),
                         ("gcmtitle", &*format!("Category:{category}")),
                         ("gcmtype", "file"),
                         ("gcmlimit", "50"),
                     ];
-                    let mut pages = files(net, &query).await?;
-                    pages.retain(photographic);
-                    pages.sort_by_key(|p| !named_after(p, category));
-                    for found in pages.iter().filter_map(|p| image(p, logo)) {
-                        if !images.iter().any(|i| i.url == found.url) {
-                            images.push(found);
-                        }
+                    let undescribed = files(net, &query).await?;
+                    pages.extend(
+                        undescribed
+                            .into_iter()
+                            .filter(|p| photographic(p, category)),
+                    );
+                }
+                for found in varied(pages, name).iter().filter_map(|p| image(p, logo)) {
+                    if !images.iter().any(|i| i.url == found.url) {
+                        images.push(found);
                     }
                 }
                 images.truncate(MAX_IMAGES);
@@ -85,9 +157,11 @@ impl Source for Commons {
 async fn files(net: &Net, which: &[(&str, &str)]) -> Result<Vec<Value>, crate::net::FetchError> {
     let mut query = vec![
         ("action", "query"),
-        ("prop", "imageinfo"),
+        ("prop", "imageinfo|revisions"),
         ("iiprop", "url|size|mime|extmetadata"),
         ("iiurlwidth", THUMBNAIL),
+        ("rvprop", "content"),
+        ("rvslots", "mediainfo"),
     ];
     query.extend(which);
     let mut body = wikimedia::get(net, HOST, &query).await?;
@@ -97,27 +171,87 @@ async fn files(net: &Net, which: &[(&str, &str)]) -> Result<Vec<Value>, crate::n
     })
 }
 
-/// Whether a file nobody chose is in a format photographs come in. A PNG in an
-/// artist's category is nearly always sheet music, a chart or a signature.
-fn photographic(page: &Value) -> bool {
-    matches!(
-        page["imageinfo"][0]["mime"].as_str(),
-        Some("image/jpeg" | "image/webp")
-    )
+/// What a file's structured data says of it, by property.
+fn statements(page: &Value) -> Value {
+    page["revisions"][0]["slots"]["mediainfo"]["content"]
+        .as_str()
+        .and_then(|content| serde_json::from_str::<Value>(content).ok())
+        .map(|mut data| data["statements"].take())
+        .unwrap_or_default()
+}
+
+/// Whether a file is said to be of the artist, in person and in few enough
+/// other things to be recognised.
+fn depicts(page: &Value, item: &str, name: &str) -> bool {
+    let statements = statements(page);
+    let depicted = statements[DEPICTS]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    depicted.len() <= MAX_DEPICTED
+        && depicted
+            .iter()
+            .any(|s| s["mainsnak"]["datavalue"]["value"]["id"] == item)
+        && !belongings(page, name)
+        && in_person(page, name)
+}
+
+/// Whether a file in the artist's category that nobody has described is likely
+/// a photograph of them: from a camera, or named after them.
+fn photographic(page: &Value, category: &str) -> bool {
+    let statements = statements(page);
+    page["imageinfo"][0]["mime"] == "image/jpeg"
+        && statements[DEPICTS].is_null()
+        && (!statements[EXPOSURE].is_null() || named_after(page, category))
+        && !belongings(page, category)
+        && in_person(page, category)
+}
+
+/// Whether a file is named after something of the artist's: their house, shirt
+/// or signature.
+fn belongings(page: &Value, name: &str) -> bool {
+    let title = page["title"].as_str().unwrap_or_default();
+    // An apostrophe parts words, whichever way it is written.
+    holds(title, name) && holds(title, &format!("{} s", bare(name)))
+}
+
+/// Whether nothing says that a file is of a likeness, a place or a design,
+/// apart from what the artist is called.
+fn in_person(page: &Value, name: &str) -> bool {
+    let categories = &page["imageinfo"][0]["extmetadata"]["Categories"]["value"];
+    [&page["title"], categories]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .all(|text| {
+            !NOT_IN_PERSON
+                .iter()
+                .any(|words| holds(text, words) && !holds(name, words))
+        })
+}
+
+/// Files named after the artist before the others, and among each of those one
+/// from every occasion before a second from any. Pictures of one occasion are
+/// uploaded together, under names that differ in a number.
+fn varied(mut pages: Vec<Value>, name: &str) -> Vec<Value> {
+    let mut occasions: HashMap<String, usize> = HashMap::new();
+    pages.sort_by_cached_key(|page| {
+        let title = page["title"].as_str().unwrap_or_default().to_lowercase();
+        let title = title.rsplit_once('.').map_or(&*title, |(title, _)| title);
+        let occasion: Vec<&str> = title
+            .split(|c: char| !c.is_alphabetic())
+            .filter(|word| word.chars().nth(1).is_some() && *word != "cropped")
+            .collect();
+        let taken = occasions.entry(occasion.join(" ")).or_default();
+        *taken += 1;
+        (!named_after(page, name), *taken)
+    });
+    pages
 }
 
 /// Whether the file's name holds the words of the category's, less any `(band)`
-/// after it. A file called something else is more often of a stage, a plaque or
-/// a sleeve.
+/// after it.
 fn named_after(page: &Value, category: &str) -> bool {
-    let artist = category.split(" (").next().unwrap_or(category);
-    let (artist, title) = (
-        artist.to_lowercase(),
-        page["title"].as_str().unwrap_or_default().to_lowercase(),
-    );
-    let artist: Vec<&str> = words(&artist).collect();
-    let title: Vec<&str> = words(&title).collect();
-    !artist.is_empty() && title.windows(artist.len()).any(|run| run == artist)
+    let title = page["title"].as_str().unwrap_or_default();
+    holds(title, category)
 }
 
 /// `logo` is the file Wikidata says is one. Any other drawing in a category
@@ -197,20 +331,99 @@ mod tests {
         assert_eq!(kind("image/svg+xml", None), None);
     }
 
+    /// A file as Commons gives it, with its categories and structured data.
+    fn file(title: &str, categories: &str, statements: Value) -> Value {
+        let mut page = page("image/jpeg", 600);
+        page["title"] = format!("File:{title}").into();
+        page["imageinfo"][0]["extmetadata"]["Categories"] = json!({"value": categories});
+        let data = json!({"statements": statements}).to_string();
+        page["revisions"] = json!([{"slots": {"mediainfo": {"content": data}}}]);
+        page
+    }
+
+    fn of(items: &[&str]) -> Value {
+        let depicted: Vec<Value> = items
+            .iter()
+            .map(|id| json!({"mainsnak": {"datavalue": {"value": {"id": id}}}}))
+            .collect();
+        json!({"P180": depicted})
+    }
+
     #[test]
-    fn charts_are_left_out_and_files_named_after_the_artist_come_first() {
-        let file = |title: &str, mime: &str| {
-            let mut page = page(mime, 600);
-            page["title"] = title.into();
-            page
+    fn a_picture_is_of_the_artist_where_its_data_says_so() {
+        let is_of = |title, categories, items: &[&str]| {
+            depicts(&file(title, categories, of(items)), "Q44190", "Radiohead")
         };
-        assert!(!photographic(&file("File:Creep.png", "image/png")));
-        assert!(photographic(&file("File:Low.jpg", "image/jpeg")));
-        let live = file("File:low live 2011.jpg", "image/jpeg");
-        assert!(named_after(&live, "Low (band)"));
-        let stage = file("File:Yellow stage.jpg", "image/jpeg");
-        assert!(!named_after(&stage, "Low (band)"));
-        assert!(!named_after(&stage, "!!!"));
+        assert!(is_of("Berlin 06.jpg", "Radiohead in 2025", &["Q44190"]));
+        assert!(is_of("Yorke.jpg", "Thom Yorke", &["Q207798", "Q44190"]));
+        // Of somebody else, or of too much to tell.
+        assert!(!is_of("Radiohead.jpg", "Cover bands", &["Q1"]));
+        let crowd = ["Q1", "Q2", "Q3", "Q4", "Q5", "Q44190"];
+        assert!(!is_of("Bands.jpg", "Radiohead", &crowd));
+        // Of a likeness.
+        assert!(!is_of(
+            "Radiohead.jpg",
+            "Radiohead|Murals in Leeds",
+            &["Q44190"]
+        ));
+        assert!(!is_of("Radiohead poster.jpg", "Radiohead", &["Q44190"]));
+        assert!(!is_of("Creep.jpg", "PD ineligible|Vinyl", &["Q44190"]));
+    }
+
+    #[test]
+    fn an_undescribed_file_is_from_a_camera_or_named_after_the_artist() {
+        let taken =
+            |title, statements| photographic(&file(title, "Low (band)", statements), "Low (band)");
+        let exposure = json!({"P6757": [{"mainsnak": {}}]});
+        assert!(taken("Festival (12 of 40).jpg", exposure));
+        // No statements at all come as a list.
+        assert!(taken("Low live 2011.jpg", json!([])));
+        assert!(!taken("Setlist.jpg", json!([])));
+        let live = file("Poster Children live.jpg", "Poster Children", json!([]));
+        assert!(photographic(&live, "Poster Children"));
+        // Somebody has said what it is of, and not that it is of them.
+        assert!(!taken("Low live 2011.jpg", of(&["Q1"])));
+        let mut chart = file("Low.png", "Low (band)", json!([]));
+        chart["imageinfo"][0]["mime"] = "image/png".into();
+        assert!(!photographic(&chart, "Low (band)"));
+    }
+
+    #[test]
+    fn what_an_artist_owns_is_not_the_artist() {
+        let owned = |title| belongings(&file(title, "", json!([])), "Low (band)");
+        assert!(owned("Duluth. Low's first house.jpg"));
+        assert!(owned("Low’s van.jpg"));
+        assert!(!owned("Low, Shrewsbury.jpg"));
+        assert!(!owned("Slow's van.jpg"));
+        let festival = file("Festival's end.jpg", "", json!([]));
+        assert!(!belongings(&festival, "!!! (band)"));
+    }
+
+    #[test]
+    fn each_occasion_is_shown_once_before_any_is_shown_twice() {
+        let titles = [
+            "Stage.jpg",
+            "Low, Berlin 06.jpg",
+            "Low, Berlin 07.jpg",
+            "Low, Leeds.jpg",
+            "Low, Leeds (cropped).jpg",
+        ];
+        let pages = titles.map(|title| file(title, "", json!([]))).to_vec();
+        let varied = varied(pages, "Low (band)");
+        let order: Vec<_> = varied
+            .iter()
+            .filter_map(|p| p["title"].as_str()?.strip_prefix("File:"))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "Low, Berlin 06.jpg",
+                "Low, Leeds.jpg",
+                "Low, Berlin 07.jpg",
+                "Low, Leeds (cropped).jpg",
+                "Stage.jpg",
+            ]
+        );
     }
 
     #[test]

@@ -121,6 +121,19 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
         .filter(|word| !word.is_empty())
 }
 
+/// A title less any `(band)` after it.
+fn bare(title: &str) -> &str {
+    title.split(" (").next().unwrap_or(title)
+}
+
+/// Whether a text holds the whole of a name, less any `(band)` after it.
+fn holds(title: &str, name: &str) -> bool {
+    let name = bare(name).to_lowercase();
+    let title = title.to_lowercase();
+    let (name, title): (Vec<_>, Vec<_>) = (words(&name).collect(), words(&title).collect());
+    !name.is_empty() && title.windows(name.len()).any(|run| run == name)
+}
+
 /// The first `limit` characters or so of a text, ending on a whole word.
 fn excerpt(text: &str, limit: usize) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -159,6 +172,13 @@ mod tests {
             plain("<a href=\"//x\">Michell\n Zappa</a> &amp; co &amp;lt;"),
             "Michell Zappa & co &lt;"
         );
+    }
+
+    #[test]
+    fn a_title_holds_a_name_as_whole_words() {
+        assert!(holds("File:low live 2011.jpg", "Low (band)"));
+        assert!(!holds("Yellow stage.jpg", "Low (band)"));
+        assert!(!holds("Yellow stage.jpg", "!!!"));
     }
 
     #[test]
