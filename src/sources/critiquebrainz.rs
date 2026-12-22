@@ -133,12 +133,14 @@ fn unprefixed(line: &str) -> &str {
     }
 }
 
-/// `[words](address)` as its words, and pictures as nothing.
+/// `[words](address)` as its words, and pictures as nothing. A link can hold a
+/// picture, so what is before an address is looked for in what is written.
 fn unlinked(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(middle) = rest.find("](") {
-        let (before, after) = (&rest[..middle], &rest[middle + 2..]);
+        out.push_str(&rest[..middle]);
+        let after = &rest[middle + 2..];
         // An address can have brackets of its own: `/wiki/Vespertine_(album)`.
         let mut depth = 1;
         let close = after.find(|c| {
@@ -149,14 +151,24 @@ fn unlinked(text: &str) -> String {
             };
             depth == 0
         });
-        let (Some(open), Some(close)) = (before.rfind('['), close) else {
-            out.push_str(&rest[..middle + 2]);
+        let mut depth = 1;
+        let open = out.rfind(|c| {
+            depth += match c {
+                ']' => 1,
+                '[' => -1,
+                _ => 0,
+            };
+            depth == 0
+        });
+        let (Some(open), Some(close)) = (open, close) else {
+            out.push_str("](");
             rest = after;
             continue;
         };
-        match before[..open].strip_suffix('!') {
-            Some(before) => out.push_str(before),
-            None => out.extend([&before[..open], &before[open + 1..]]),
+        if out[..open].ends_with('!') {
+            out.truncate(open - 1);
+        } else {
+            out.remove(open);
         }
         rest = &after[close + 1..];
     }
@@ -167,30 +179,47 @@ fn unlinked(text: &str) -> String {
 /// A paragraph without the asterisks and underscores around its words. Those
 /// that come in no pair, or inside a word, are part of what it says.
 fn unemphasised(text: &str) -> String {
-    let marks: Vec<(usize, &str)> = runs(text);
-    let mut dropped = vec![false; marks.len()];
-    let mut open: Option<usize> = None;
-    for (i, (at, mark)) in marks.iter().enumerate() {
+    let runs = runs(text);
+    // How many marks of each run are left, and the runs that wait for their pair.
+    let mut left: Vec<usize> = runs.iter().map(|(_, run)| run.len()).collect();
+    let mut open: Vec<usize> = Vec::new();
+    for (i, (at, run)) in runs.iter().enumerate() {
         let before = text[..*at].chars().next_back();
-        let after = text[at + mark.len()..].chars().next();
+        let after = text[at + run.len()..].chars().next();
         let inside = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
         if inside(before) && inside(after) {
             continue;
         }
-        match open {
-            Some(opened) if marks[opened].1 == *mark => {
-                (dropped[opened], dropped[i]) = (true, true);
-                open = None;
-            }
-            _ if !inside(before) && after.is_some_and(|c| !c.is_whitespace()) => open = Some(i),
-            _ => {}
+        let same = |other: &usize| runs[*other].1.starts_with(&run[..1]);
+        if let Some(pair) = open.iter().rposition(|o| same(o) && left[*o] == left[i]) {
+            (left[open[pair]], left[i]) = (0, 0);
+            open.truncate(pair);
+        } else if let [.., outer, inner] = open[..]
+            && same(&outer)
+            && same(&inner)
+            && left[outer] + left[inner] == left[i]
+        {
+            // `**A *great***`
+            (left[outer], left[inner], left[i]) = (0, 0, 0);
+            open.truncate(open.len() - 2);
+        } else if let Some(last) = open.last().copied()
+            && same(&last)
+            && left[last] == 3
+            && left[i] < 3
+        {
+            // `***A* great**`
+            left[last] -= left[i];
+            left[i] = 0;
+        } else if !inside(before) && after.is_some_and(|c| !c.is_whitespace()) {
+            open.push(i);
         }
     }
     let mut out = String::with_capacity(text.len());
     let mut from = 0;
-    for ((at, mark), _) in marks.iter().zip(dropped).filter(|(_, dropped)| *dropped) {
+    for ((at, run), left) in runs.iter().zip(left) {
         out.push_str(&text[from..*at]);
-        from = at + mark.len();
+        out.push_str(&run[..left]);
+        from = at + run.len();
     }
     out.push_str(&text[from..]);
     out
@@ -244,6 +273,24 @@ mod tests {
             unmarked("![Sleeve](http://x/s.jpg) > one\n> two\n- three"),
             " > one two three"
         );
+        for (text, words) in [
+            ("**A *great* record**", "A great record"),
+            ("*A **great** record*", "A great record"),
+            (
+                "**A *great***, and _a **sad**_ one",
+                "A great, and a sad one",
+            ),
+            ("***A* great record**", "A great record"),
+            ("**A _great record**", "A _great record"),
+            ("*The s*** album*", "The s*** album"),
+            ("[![Sleeve](http://x/s.jpg)](http://x) Good", " Good"),
+            (
+                "[*OK* [1997]](http://x) is [Sic] good",
+                "OK [1997] is [Sic] good",
+            ),
+        ] {
+            assert_eq!(unmarked(text), words);
+        }
         assert_eq!(
             unmarked("[Björk](http://x)[Low](http://y_(band)) ](z"),
             "BjörkLow ](z"

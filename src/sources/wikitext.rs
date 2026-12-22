@@ -14,16 +14,27 @@
 //! that cannot be read is left out and the rest are kept. The critic's words, if
 //! the article quotes any, are found by [`quotations`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::panic::{self, AssertUnwindSafe};
 
 use jiff::fmt::strtime;
 
+use super::bare;
 use super::quotations::{self, Keys};
 use crate::model::Review;
 
 const TABLES: &[&str] = &["music ratings", "album ratings", "album reviews"];
 /// Rows a table may have; the template itself stops at 15.
 const MAX_ROWS: usize = 30;
+/// Where a citation says what publication it is of.
+const WORKS: [&str; 6] = [
+    "journal",
+    "magazine",
+    "newspaper",
+    "publisher",
+    "website",
+    "work",
+];
 
 pub fn reviews(source: &str, article: &str) -> Vec<Review> {
     let source = without(source, "<!--", "-->");
@@ -53,8 +64,39 @@ pub fn reviews(source: &str, article: &str) -> Vec<Review> {
             }
         }
     }
-    quotations::give(&mut reviews, &source, &citations);
+    // The scores are worth having whatever becomes of this.
+    if !survived(|| quotations::give(&mut reviews, &source, &citations, &works(&source))) {
+        tracing::error!(
+            article,
+            "could not look for what critics are quoted as saying"
+        );
+    }
     reviews.into_iter().map(|(review, _)| review).collect()
+}
+
+/// Whether some work was finished, and did not panic. What it had changed by
+/// then stays so.
+fn survived(work: impl FnOnce()) -> bool {
+    panic::catch_unwind(AssertUnwindSafe(work)).is_ok()
+}
+
+/// The publications an article on an album cites, less the artist and the album,
+/// whose own site and sleeve notes can be cited as such.
+fn works(source: &str) -> HashSet<String> {
+    let about = templates(source).find(|t| t.name == "infobox album");
+    let own: Vec<String> = about
+        .iter()
+        .flat_map(|t| [t.get("artist"), t.get("name")])
+        .flatten()
+        .map(text)
+        .collect();
+    let cited = refs(source).into_iter().filter_map(|r| r.content);
+    cited
+        .flat_map(templates)
+        .filter(|t| t.name.starts_with("cit"))
+        .flat_map(|t| WORKS.map(|key| t.get(key).map(text).unwrap_or_default()))
+        .filter(|name| !name.is_empty() && !own.iter().any(|own| own == bare(name)))
+        .collect()
 }
 
 /// A publication that reviewed the album twice has both scores in one cell, a
@@ -139,7 +181,8 @@ fn review(
 pub fn keys(cited: &Ref<'_>, citations: &HashMap<String, String>) -> Keys {
     let mut keys: Keys = cited
         .name
-        .map(|n| format!("name:{n}"))
+        .filter(|name| !name.is_empty())
+        .map(|name| format!("name:{name}"))
         .into_iter()
         .collect();
     let content = cited
@@ -150,23 +193,34 @@ pub fn keys(cited: &Ref<'_>, citations: &HashMap<String, String>) -> Keys {
         if quotations::SHORT.contains(&t.name.as_str()) {
             keys.insert(short(&t));
         } else if t.name.starts_with("cit") {
-            keys.insert(match t.get("url").filter(|url| !url.is_empty()) {
+            keys.extend(match t.get("url").filter(|url| !url.is_empty()) {
                 Some(url) => {
                     let url = url.split_once("://").map_or(url, |(_, rest)| rest);
                     let url = url.trim_start_matches("www.").trim_end_matches('/');
-                    format!("url:{url}")
+                    Some(format!("url:{url}"))
                 }
-                None => {
-                    let said = [
-                        "last", "title", "chapter", "magazine", "work", "date", "year",
-                    ];
-                    let said = said.map(|key| t.get(key).map(text).unwrap_or_default());
-                    format!("print:{}", said.join("|")).to_lowercase()
-                }
+                None => printed(&t),
             });
         }
     }
     keys
+}
+
+/// All that a citation says of something with no address, or nothing where
+/// that is as true of another article in the same issue.
+fn printed(citation: &Template) -> Option<String> {
+    let said = |keys: &[&str]| -> Vec<String> {
+        keys.iter()
+            .map(|key| citation.get(key).map(text).unwrap_or_default())
+            .collect()
+    };
+    let any = |keys: &[&str]| said(keys).iter().any(|value| !value.is_empty());
+    let authors = ["author", "author1", "first", "first1", "last", "last1"];
+    let issue = ["date", "issue", "number", "volume", "year"];
+    let place = ["chapter", "page", "pages", "title"];
+    let told = any(&place) || (any(&authors) && any(&issue));
+    let all = [&authors[..], &issue, &place, &WORKS].concat();
+    told.then(|| format!("print:{}|{}", citation.name, said(&all).join("|")).to_lowercase())
 }
 
 /// A citation by author and year, whatever the page.
@@ -639,6 +693,45 @@ mod tests {
                 (2, "Notes", "Y".into()),
             ]
         );
+    }
+
+    #[test]
+    fn printed_articles_are_told_apart_by_all_that_is_said_of_them() {
+        let keys = |said: &str| {
+            let source = format!("<ref>{{{{cite magazine|magazine=Q|{said}}}}}</ref>");
+            keys(&refs(&source)[0], &HashMap::new())
+        };
+        let kent = "author=Nick Kent|date=July 1997";
+        assert_eq!(keys(kent), keys("date=July 1997 | author = Nick Kent"));
+        for (one, other) in [
+            (kent, "author=Danny Eccleston|date=July 1997"),
+            ("title=Albums|issue=1", "title=Albums|issue=2"),
+            ("title=Albums|volume=1", "title=Albums|volume=2"),
+            ("title=Albums|page=1", "title=Albums|page=2"),
+            ("title=Albums|newspaper=A", "title=Albums|newspaper=B"),
+            ("title=Albums|journal=A", "title=Albums|journal=B"),
+        ] {
+            assert!(!keys(one).is_empty());
+            assert!(keys(one).is_disjoint(&keys(other)), "{one}");
+        }
+        // As true of any other article in the issue, or by the critic.
+        assert_eq!(keys("date=July 1997"), Keys::new());
+        assert_eq!(keys("author=Nick Kent"), Keys::new());
+    }
+
+    #[test]
+    fn the_artist_and_the_album_are_not_publications_the_article_cites() {
+        let source = "{{Infobox album|name=Load|artist=[[Metallica]]}}\
+            <ref>{{cite AV media notes|title=Notes|work=''Load'' (booklet)}}</ref>\
+            <ref>{{cite web|url=http://m.example|publisher=[[Metallica]]}}</ref>\
+            <ref>{{cite web|url=http://n.example|work=''[[NME]]''}}</ref>";
+        assert_eq!(works(source), HashSet::from(["NME".to_string()]));
+    }
+
+    #[test]
+    fn a_panic_ends_only_the_work_that_panicked() {
+        assert!(survived(|| ()));
+        assert!(!survived(|| panic!("as a slip in reading markup would")));
     }
 
     #[test]

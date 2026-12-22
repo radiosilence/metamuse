@@ -8,9 +8,10 @@
 //!
 //! A quotation is given to a review only where the sentence names its
 //! publication and the citation is of that review, and not of something else by
-//! the same critic. Where the sentence names another publication too, or not the
-//! critic, the citation has to come right after the quotation. People quote
-//! records, musicians and lists as well, so what cannot be told is left out.
+//! the same critic. The words of one critic given to another are worse than
+//! none, so where a sentence can be read in two ways nobody gets them. People
+//! quote records, musicians and lists as well, and what cannot be told is left
+//! out.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -43,10 +44,16 @@ const ASIDES: [&str; 4] = ["clear", "efn", "refn", "rp"];
 /// Citations by author and year.
 pub const SHORT: [&str; 4] = ["harv", "harvnb", "sfn", "sfnp"];
 
-/// Words that turn a quotation after them into what the critic did not find.
-const DENIALS: [&str; 8] = [
-    "hardly", "instead", "neither", "never", "no", "not", "unlike", "without",
+/// Words that turn a quotation after them into what the critic did not find,
+/// and how such words begin.
+const DENIALS: [&str; 16] = [
+    "barely", "cannot", "hardly", "instead", "mistake", "neither", "never", "no", "none", "nor",
+    "not", "rarely", "rather", "seldom", "unlike", "without",
 ];
+const DENYING: [&str; 5] = ["absen", "avoid", "eschew", "fail", "lack"];
+
+/// Where one clause ends and the next begins.
+const BREAKS: [char; 5] = [',', ';', ':', '—', '–'];
 
 /// What identifies the thing cited. Two citations with one of these in common
 /// are of the same thing.
@@ -63,10 +70,26 @@ fn is_cited(c: char) -> bool {
     ('\u{F0000}'..='\u{FFFFD}').contains(&c)
 }
 
+/// Whether a character has no meaning of its own, so that it can have one here.
+fn is_private(c: char) -> bool {
+    is_cited(c) || ('\u{E000}'..='\u{F8FF}').contains(&c)
+}
+
 /// Puts what critics are quoted as saying in `source` in those of their
-/// `reviews` that have no words.
-pub fn give(reviews: &mut [(Review, Keys)], source: &str, citations: &HashMap<String, String>) {
-    let (prose, cited) = prose(source, citations);
+/// `reviews` that have no words. `works` are the publications that the article
+/// cites, whether they reviewed the record or not.
+pub fn give(
+    reviews: &mut [(Review, Keys)],
+    source: &str,
+    defined: &HashMap<String, String>,
+    works: &HashSet<String>,
+) {
+    let (prose, cited) = prose(source, defined);
+    let publications: HashSet<String> = reviews
+        .iter()
+        .map(|(review, _)| known_as(&review.publication).to_string())
+        .chain(works.iter().map(|work| known_as(work).to_string()))
+        .collect();
     let mut around: Vec<(usize, bool)> = Vec::new();
     for line in prose.lines().map(str::trim) {
         if let Some((level, heading)) = wikitext::heading(line) {
@@ -78,69 +101,129 @@ pub fn give(reviews: &mut [(Review, Keys)], source: &str, citations: &HashMap<St
             // Tables and lists are not sentences.
             && !line.starts_with(['|', '!', '{', '*', '#', ':', ';'])
         {
-            paragraph(reviews, &plain(line), &cited);
+            let text = plain(&decoded(line)).replace(['“', '”'], "\"");
+            paragraph(reviews, &text, &cited, &publications);
         }
     }
 }
 
-fn paragraph(reviews: &mut [(Review, Keys)], text: &str, cited: &[Keys]) {
+fn paragraph(
+    reviews: &mut [(Review, Keys)],
+    text: &str,
+    cited: &[Keys],
+    publications: &HashSet<String>,
+) {
     let Some(quotations) = quotations(text) else {
         return;
     };
-    for sentence in sentences(text, &quotations) {
-        let within: Vec<_> = quotations
-            .iter()
-            .filter(|q| sentence.contains(&q.start))
-            .cloned()
-            .collect();
-        let said = unquoted(&text[sentence.clone()]);
-        let named: Vec<usize> = (0..reviews.len())
-            .filter(|i| last_named(&said, &reviews[*i].0.publication).is_some())
-            .collect();
-        for i in &named {
-            let (review, keys) = &reviews[*i];
-            if review.excerpt.is_some() {
+    for range in sentences(text, &quotations) {
+        let said = unquoted(&text[range.clone()]);
+        let sentence = Sentence {
+            text,
+            quotations: quotations
+                .iter()
+                .filter(|q| range.contains(&q.start))
+                .cloned()
+                .collect(),
+            named: publications
+                .iter()
+                .map(String::as_str)
+                .filter(|name| last_named(&said, name).is_some())
+                .collect(),
+            range,
+            said,
+            cited,
+        };
+        for i in 0..reviews.len() {
+            if reviews[i].0.excerpt.is_some() {
                 continue;
             }
-            // One publication can have two reviews.
-            let others: Vec<&str> = named
+            let longest = sentence
+                .quotations
                 .iter()
-                .map(|other| reviews[*other].0.publication.as_str())
-                .filter(|other| bare(other) != bare(&review.publication))
-                .collect();
-            let critic = review.author.as_deref().and_then(surname);
-            let told = others.is_empty() && critic.is_none_or(|name| holds(&said, name));
-            let longest = within
-                .iter()
-                .filter(|q| {
-                    let before = &text[sentence.start..q.start - 1];
-                    let (at, marks) = citations(text, q.start);
-                    let cites = marks
-                        .iter()
-                        .filter_map(|mark| cited.get(*mark))
-                        .any(|cited| !cited.is_disjoint(keys));
-                    // Where the sentence leaves it open whose words these are,
-                    // the citation right after them has to tell.
-                    let attached = || {
-                        let last = |name: &str| last_named(&unquoted(before), name);
-                        at < sentence.end
-                            && !within
-                                .iter()
-                                .any(|other| (q.end..at).contains(&other.start))
-                            && others
-                                .iter()
-                                .all(|other| last(other) < last(&review.publication))
-                    };
-                    cites && (told || attached()) && opinion(before, &text[(*q).clone()])
-                })
+                .filter(|q| sentence.quotes(q, reviews, i))
+                .filter(|q| opinion(sentence.before(q), &text[(*q).clone()]))
                 .map(|q| text[q.clone()].replace(is_cited, ""))
-                .max_by_key(String::len)
-                .map(|quotation| {
-                    excerpt(quotation.trim_end_matches([' ', ',', ';', ':']), EXCERPT)
-                });
-            reviews[*i].0.excerpt = longest;
+                .max_by_key(String::len);
+            reviews[i].0.excerpt = longest.map(|quotation| {
+                excerpt(quotation.trim_end_matches([' ', ',', ';', ':']), EXCERPT)
+            });
         }
     }
+}
+
+struct Sentence<'a> {
+    /// The paragraph it is in.
+    text: &'a str,
+    range: Range<usize>,
+    quotations: Vec<Range<usize>>,
+    /// What it says itself, without what it quotes.
+    said: String,
+    /// The publications in that.
+    named: Vec<&'a str>,
+    /// What each citation in the article is of.
+    cited: &'a [Keys],
+}
+
+impl Sentence<'_> {
+    /// What comes before the marks around a quotation.
+    fn before(&self, q: &Range<usize>) -> &str {
+        &self.text[self.range.start..q.start - 1]
+    }
+
+    /// Whether a quotation in this is from the `i`th of the reviews, and can be
+    /// from nothing else.
+    fn quotes(&self, q: &Range<usize>, reviews: &[(Review, Keys)], i: usize) -> bool {
+        let (review, keys) = &reviews[i];
+        let publication = known_as(&review.publication);
+        let (at, marks) = citations(self.text, q.start);
+        let run: Vec<&Keys> = marks.iter().filter_map(|m| self.cited.get(*m)).collect();
+        let cites = |keys: &Keys| run.iter().any(|cited| !cited.is_disjoint(keys));
+        // Nothing tells one review by a publication from its other.
+        let twice = reviews.iter().enumerate().any(|(other, (review, keys))| {
+            other != i && known_as(&review.publication) == publication && cites(keys)
+        });
+        if !self.named.contains(&publication) || !cites(keys) || twice {
+            return false;
+        }
+        let others = || self.named.iter().filter(|name| **name != publication);
+        let critic = review.author.as_deref().and_then(surname);
+        let by_critic = critic.is_none_or(|name| holds(&self.said, name));
+        let names = |text: &str| {
+            last_named(text, publication).is_some() || critic.is_some_and(|name| holds(text, name))
+        };
+        let clause = clause(self.before(q));
+        if by_critic && names(clause) && others().all(|name| last_named(clause, name).is_none()) {
+            return true;
+        }
+        // The words before it do not tell, so what is cited has to: this alone.
+        let before = unquoted(self.before(q));
+        let last = |name: &str| last_named(&before, name);
+        let followed = self
+            .quotations
+            .iter()
+            .any(|other| (q.end..at).contains(&other.start));
+        let alone = others().next().is_none() && by_critic;
+        run.iter().all(|cited| !cited.is_disjoint(keys))
+            && others().all(|other| last(other) < last(publication))
+            && ((!followed && at < self.range.end) || (alone && (!followed || names(&before))))
+    }
+}
+
+/// The words that lead up to a quotation, less any that lead up to another or
+/// are about something else.
+fn clause(before: &str) -> &str {
+    let since = before
+        .rsplit(|c| c == '"' || is_cited(c))
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches([' ', ',', ':']);
+    let clause = since.rsplit(BREAKS).next().unwrap_or_default();
+    [" and ", " but ", " whereas ", " while "]
+        .iter()
+        .fold(clause, |clause, word| {
+            clause.rsplit(word).next().unwrap_or_default()
+        })
 }
 
 /// The first citations from the start of a quotation, which may come sentences
@@ -167,18 +250,20 @@ fn opinion(before: &str, quotation: &str) -> bool {
     let rest = quotation.starts_with("of ") || quotation.starts_with("out of ");
     let unquoted = unquoted(before);
     let clause = unquoted
-        .rsplit([',', ';', ':', '—', '–'])
+        .trim_end_matches([' ', ',', ':'])
+        .rsplit(BREAKS)
         .next()
         .and_then(|clause| clause.rsplit(" but ").next())
         .unwrap_or_default();
     // "Its list of", "in its flouting of", "the same mistake of": a part of
     // something else that the sentence says.
-    let part = clause.trim_end().ends_with(" of");
+    let part = clause.ends_with(" of");
     let clause = clause.to_lowercase();
-    let denied = clause.contains("n't")
-        || clause.contains("n’t")
+    let denied = ["n't", "n’t", "far from"]
+        .iter()
+        .any(|said| clause.contains(said))
         || words(&clause).any(|word| {
-            DENIALS.contains(&word) || word.starts_with("lack") || word.starts_with("avoid")
+            DENIALS.contains(&word) || DENYING.iter().any(|start| word.starts_with(start))
         });
     // "Quoted the singer as saying".
     let of_another = words(&unquoted).any(|word| word.starts_with("quot"));
@@ -218,24 +303,30 @@ fn quotations(text: &str) -> Option<Vec<Range<usize>>> {
     Some(quotations)
 }
 
-/// The sentences of a paragraph, each with the citations after it.
+/// The sentences of a paragraph, each with the citations after it and without
+/// the space before it.
 fn sentences(text: &str, quotations: &[Range<usize>]) -> Vec<Range<usize>> {
     let mut sentences = Vec::new();
     let mut start = 0;
     for (at, _) in text.match_indices(['.', '!', '?']) {
         let rest = &text[at + 1..];
         let closed = rest.trim_start_matches(|c: char| is_cited(c) || "\"')]".contains(c));
-        let end = text.len() - closed.len();
+        let mut end = text.len() - closed.len();
+        // A mark that opens a quotation closes no sentence.
+        let opens = quotations
+            .iter()
+            .map(|q| q.start - 1)
+            .find(|open| (at + 1..end).contains(open));
+        end = opens.unwrap_or(end);
         // Inside a quotation that goes on after this.
         let inside = quotations.iter().any(|q| q.contains(&at) && end <= q.end);
-        let next = closed
-            .trim_start()
-            .trim_start_matches(['"', '\'', '[', '(']);
-        let begins = closed.starts_with(char::is_whitespace)
+        let spaced = text[end..].trim_start();
+        let next = spaced.trim_start_matches(['"', '\'', '[', '(']);
+        let begins = (opens.is_some() || text[end..].starts_with(char::is_whitespace))
             && next.starts_with(|c: char| c.is_uppercase() || c.is_ascii_digit());
         if at >= start && !inside && begins && !abbreviated(&text[start..at]) {
             sentences.push(start..end);
-            start = end;
+            start = text.len() - spaced.len();
         }
     }
     sentences.push(start..text.len());
@@ -260,12 +351,18 @@ fn unquoted(text: &str) -> String {
     text.split('"').step_by(2).collect()
 }
 
+/// A publication's name less what is only sometimes written: "The", and what
+/// tells it from another of the name.
+fn known_as(publication: &str) -> &str {
+    let name = bare(publication).trim();
+    name.strip_prefix("The ").unwrap_or(name)
+}
+
 /// Where a text last names a publication, and not another whose name has the
 /// first's in it: *Rolling Stone* is not *The Rolling Stone Album Guide*, nor
 /// *The Times* the *Los Angeles Times*.
 fn last_named(text: &str, publication: &str) -> Option<usize> {
-    let name = bare(publication);
-    let name = name.strip_prefix("The ").unwrap_or(name);
+    let name = known_as(publication);
     let capital = |word: &str| word.starts_with(char::is_uppercase);
     let whole = |at: usize| {
         let (before, after) = (&text[..at], &text[at + name.len()..]);
@@ -304,10 +401,11 @@ fn title(quotation: &str) -> bool {
 /// The text of an article with each citation as one character, and what each
 /// of them cites.
 fn prose(source: &str, defined: &HashMap<String, String>) -> (String, Vec<Keys>) {
+    let source = source.replace(is_private, "");
     let mut cited = Vec::new();
     let mut out = String::with_capacity(source.len());
-    let mut rest = source;
-    for r in wikitext::refs(source) {
+    let mut rest = source.as_str();
+    for r in wikitext::refs(&source) {
         if let Some((before, after)) = rest.split_once(r.whole) {
             out.push_str(before);
             cite(&mut out, &mut cited, wikitext::keys(&r, defined));
@@ -316,12 +414,114 @@ fn prose(source: &str, defined: &HashMap<String, String>) -> (String, Vec<Keys>)
     }
     out.push_str(rest);
     let shown = shown(&out, &mut cited);
-    let text = linked(&shown)
-        .replace("'''", "")
-        .replace("''", "")
-        .replace(APOSTROPHE, "'")
-        .replace(['“', '”'], "\"");
-    (text, cited)
+    (unstyled(&linked(&shown)).replace(APOSTROPHE, "'"), cited)
+}
+
+/// `markup` without the apostrophes that make it italic or bold. In
+/// `''Mojo'''s` the first of three is the word's own.
+fn unstyled(markup: &str) -> String {
+    let mut out = String::with_capacity(markup.len());
+    let (mut italic, mut bold) = (false, false);
+    let mut rest = markup;
+    while let Some(at) = rest.find(['\'', '\n']) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if let Some(after) = rest.strip_prefix('\n') {
+            // Neither goes on into the next line.
+            (italic, bold) = (false, false);
+            out.push('\n');
+            rest = after;
+            continue;
+        }
+        let after = rest.trim_start_matches('\'');
+        let marks = rest.len() - after.len();
+        let within =
+            out.ends_with(|c: char| !c.is_whitespace()) && after.starts_with(char::is_alphanumeric);
+        let own = match marks {
+            1 => 1,
+            2 => {
+                italic = !italic;
+                0
+            }
+            3 if italic && !bold && within => {
+                italic = false;
+                1
+            }
+            3 | 4 => {
+                bold = !bold;
+                marks - 3
+            }
+            _ => {
+                (italic, bold) = (!italic, !bold);
+                marks - 5
+            }
+        };
+        out.extend(std::iter::repeat_n('\'', own));
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A line with its entities as the characters they stand for, but for those of
+/// a tag. One that is not known cannot be read.
+fn decoded(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let entity = rest[1..]
+            .split_once(';')
+            .map(|(name, _)| name)
+            .filter(|name| {
+                let name = name.strip_prefix('#').unwrap_or(name);
+                // `R&B;` has none.
+                (2..=10).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric())
+            });
+        let Some(entity) = entity else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        match character(entity) {
+            Some('<') => out.push_str("&lt;"),
+            Some('>') => out.push_str("&gt;"),
+            Some('&') => out.push_str("&amp;"),
+            Some(c) if !is_private(c) && !c.is_control() => out.push(c),
+            _ => out.push(UNREADABLE),
+        }
+        rest = &rest[entity.len() + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn character(entity: &str) -> Option<char> {
+    if let Some(number) = entity.strip_prefix('#') {
+        let code = match number.strip_prefix(['x', 'X']) {
+            Some(hex) => u32::from_str_radix(hex, 16),
+            None => number.parse(),
+        };
+        return code.ok().and_then(char::from_u32);
+    }
+    Some(match entity {
+        "amp" => '&',
+        "apos" => '\'',
+        "emsp" | "ensp" | "hairsp" | "nbsp" | "thinsp" => ' ',
+        "gt" => '>',
+        "hellip" => '…',
+        "ldquo" => '“',
+        "lsquo" => '‘',
+        "lt" => '<',
+        "mdash" => '—',
+        "minus" => '−',
+        "ndash" => '–',
+        "quot" => '"',
+        "rdquo" => '”',
+        "rsquo" => '’',
+        _ => return None,
+    })
 }
 
 fn cite(out: &mut String, cited: &mut Vec<Keys>, keys: Keys) {
@@ -459,12 +659,133 @@ mod tests {
         };
         let (mojo, q) = (r#"<ref name="Kent"/>"#, "{{sfn|Cavanagh|1997|p=2}}");
         assert_eq!(said(mojo, q), both);
-        // The other quotation stands between the first and its citation.
-        assert_eq!(said("", &format!("{mojo}{q}")), one("Q", cavanagh));
-        // These are the words of one with the citation of the other.
-        assert_eq!(said("", mojo), []);
-        // The citation is another sentence's.
-        assert_eq!(said(mojo, &format!(" It sold.{q}")), one("Mojo", kent));
+        // Each has its publication before it.
+        assert_eq!(said("", &format!("{mojo}{q}")), both);
+        // The second has the citation of the first.
+        assert_eq!(said("", mojo), one("Mojo", kent));
+        // The words before it tell whose it is, so its citation can be later.
+        assert_eq!(said(mojo, &format!(" It sold.{q}")), both);
+    }
+
+    #[test]
+    fn the_words_of_a_critic_who_is_not_in_the_table_are_nobodys() {
+        let nick = "a dreary, bloodless waste of an hour";
+        for nme in ["|work=NME", "", "|publisher=[[NME]]"] {
+            let harris = format!("<ref>{{{{cite web|url=http://nme.example/1{nme}}}}}</ref>");
+            for (first, last) in [("", harris.as_str()), (harris.as_str(), "")] {
+                let prose = format!(
+                    r#"John Harris of ''NME'' called it "one of the finest records of all"{first} and Nick Kent of ''Mojo'' found it "{nick}".{last}<ref name="Kent"/>"#
+                );
+                assert_eq!(quoted(&prose), one("Mojo", nick), "{prose}");
+            }
+        }
+        // Only one of them is cited.
+        let prose = r#"John Harris of ''NME'' called it "one of the finest records of all" and Nick Kent of ''Mojo'' agreed that it was "good".<ref name="Kent"/>"#;
+        assert_eq!(quoted(prose), []);
+        // Known to be a publication from what the article cites elsewhere.
+        let prose = r#"It sold.<ref>{{cite web|url=http://nme.example/1|work=NME}}</ref> Nick Kent of ''Mojo'' found it "dull", where ''NME'' saw "one of the finest records of all".<ref name="Kent"/>"#;
+        assert_eq!(quoted(prose), []);
+    }
+
+    #[test]
+    fn several_citations_do_not_tell_so_the_words_before_have_to() {
+        let said = "there will never be another like it";
+        let prose = |before: &str| {
+            quoted(&format!(
+                r#"{before} "{said}".<ref name="Kent"/><ref>{{{{cite web|url=http://mojo.example/2012}}}}</ref>"#
+            ))
+        };
+        assert_eq!(prose("Nick Kent of ''Mojo'' wrote that"), one("Mojo", said));
+        assert_eq!(prose("''Mojo'' wrote that"), []);
+        assert_eq!(
+            prose("Nick Kent praised it in ''Mojo'', and others agreed that"),
+            []
+        );
+    }
+
+    #[test]
+    fn a_sentence_after_the_first_is_read_like_it() {
+        let said = "there will never be another like it";
+        let prose = |sentence: &str| quoted(&format!(r#"It sold. {sentence}.<ref name="Kent"/>"#));
+        assert_eq!(
+            prose(&format!(r#"In ''Mojo'', Nick Kent wrote that "{said}""#)),
+            one("Mojo", said)
+        );
+        // Q is named as well, and nearer.
+        assert_eq!(
+            prose(&format!(
+                r#"In ''Q'' it was "{said}" to Nick Kent of ''Mojo''"#
+            )),
+            []
+        );
+    }
+
+    #[test]
+    fn a_quotation_that_opens_right_after_a_full_stop_is_read() {
+        let prose = r#"It was praised." A work of rare and lasting beauty", wrote Nick Kent of ''Mojo''.<ref name="Kent"/>"#;
+        assert_eq!(
+            quoted(prose),
+            one("Mojo", "A work of rare and lasting beauty")
+        );
+    }
+
+    #[test]
+    fn a_slip_anywhere_in_an_article_is_survived() {
+        let prose = r#"It sold. [[Nick Kent|Kent]] of ''Mojo'''s staff said "a dreary, bloodless waste &mdash; of an hour".<ref name="Kent"/> {{nowrap|"It was" (not) good."}}{{sfn|É|1}}"#;
+        let source = format!("== Reception ==\n{prose}\n");
+        let slips = [
+            "\"",
+            ".",
+            ".\"",
+            "'",
+            "[[",
+            "]]",
+            "{{",
+            "}}",
+            "&",
+            ";",
+            "<",
+            "é ",
+            "\u{f0000}",
+        ];
+        for (at, _) in source.char_indices() {
+            for slip in slips {
+                let slipped = format!("{}{slip}{}", &source[..at], &source[at..]);
+                let review = Review {
+                    publication: "Mojo".into(),
+                    author: Some("Nick Kent".into()),
+                    ..Review::default()
+                };
+                let mut reviews = [(review, Keys::from(["name:Kent".to_string()]))];
+                give(&mut reviews, &slipped, &HashMap::new(), &HashSet::new());
+            }
+        }
+    }
+
+    #[test]
+    fn a_quotation_cited_to_two_reviews_by_one_publication_is_of_neither() {
+        let prose = r#"''Pitchfork'' called it "a perfect record, and a sad one".<ref name="p1"/><ref name="p2"/>"#;
+        assert_eq!(quoted(prose), []);
+    }
+
+    #[test]
+    fn entities_and_apostrophes_are_what_they_show() {
+        let prose = r#"''Mojo'''s Nick Kent said &ldquo;''Kid A'''s a '''great''' record&mdash;R&B; at 3&#58;00&#x2014;&hellip; ''one'' of ''theirs''&rdquo;.<ref name="Kent"/>"#;
+        assert_eq!(
+            quoted(prose),
+            one(
+                "Mojo",
+                "Kid A's a great record—R&B; at 3:00—… one of theirs"
+            )
+        );
+        assert_eq!(
+            unstyled("''Mojo'''s '''''x''''' '''y''' ''''z'''"),
+            "Mojo's x y 'z"
+        );
+        // Nothing is said by what cannot be read.
+        let prose =
+            r#"Nick Kent of ''Mojo'' said "it is a &hearts; of rare beauty".<ref name="Kent"/>"#;
+        assert_eq!(quoted(prose), []);
     }
 
     #[test]
@@ -577,6 +898,12 @@ mod tests {
             "He liked it, in its flouting of ",
             "He put it on a list of ",
             "Unlike the ",
+            "He heard a dirge rather than ",
+            "He wrote that nobody cannot hear ",
+            "It was neither good nor ",
+            "He found it far from ",
+            "He said that it failed to be ",
+            "He said that it was not: ",
             "He quoted the singer, who called it ",
             "He said it lacked \"tunes\" and ",
             "He liked the song \"Inertia Creeps\", saying it had ",
@@ -635,7 +962,7 @@ mod tests {
         let quotations = quotations(text).expect("they pair up");
         let sentences: Vec<&str> = sentences(text, &quotations)
             .into_iter()
-            .map(|s| text[s].trim())
+            .map(|s| &text[s])
             .collect();
         assert_eq!(
             sentences,
