@@ -19,7 +19,6 @@ use std::panic::{self, AssertUnwindSafe};
 
 use jiff::fmt::strtime;
 
-use super::bare;
 use super::quotations::{self, Keys};
 use crate::model::Review;
 
@@ -27,10 +26,12 @@ const TABLES: &[&str] = &["music ratings", "album ratings", "album reviews"];
 /// Rows a table may have; the template itself stops at 15.
 const MAX_ROWS: usize = 30;
 /// Where a citation says what publication it is of.
-const WORKS: [&str; 6] = [
+const WORKS: [&str; 8] = [
+    "encyclopedia",
     "journal",
     "magazine",
     "newspaper",
+    "periodical",
     "publisher",
     "website",
     "work",
@@ -80,8 +81,8 @@ fn survived(work: impl FnOnce()) -> bool {
     panic::catch_unwind(AssertUnwindSafe(work)).is_ok()
 }
 
-/// The publications an article on an album cites, less the artist and the album,
-/// whose own site and sleeve notes can be cited as such.
+/// The publications an article on an album cites, books among them, less the
+/// artist and the album, whose own site and sleeve notes can be cited as such.
 fn works(source: &str) -> HashSet<String> {
     let about = templates(source).find(|t| t.name == "infobox album");
     let own: Vec<String> = about
@@ -94,8 +95,20 @@ fn works(source: &str) -> HashSet<String> {
     cited
         .flat_map(templates)
         .filter(|t| t.name.starts_with("cit"))
-        .flat_map(|t| WORKS.map(|key| t.get(key).map(text).unwrap_or_default()))
-        .filter(|name| !name.is_empty() && !own.iter().any(|own| own == bare(name)))
+        .flat_map(|t| {
+            let is_book = t.name == "cite book" || t.get("isbn").is_some();
+            let title = is_book.then_some("title");
+            let named: Vec<String> = WORKS
+                .into_iter()
+                .chain(title)
+                .filter_map(|key| t.get(key).map(text))
+                .collect();
+            named
+        })
+        .map(|name| quotations::loosely(&name).to_string())
+        // `work=music` is no name.
+        .filter(|name| name.contains(|c: char| c.is_uppercase() || c.is_ascii_digit()))
+        .filter(|name| !own.iter().any(|own| quotations::loosely(own) == name))
         .collect()
 }
 
@@ -156,6 +169,7 @@ fn review(
     let cited = refs
         .iter()
         .flat_map(|r| keys(r, citations))
+        .flatten()
         .chain(
             templates(cell)
                 .filter(|t| quotations::SHORT.contains(&t.name.as_str()))
@@ -176,10 +190,11 @@ fn review(
     Some((review, cited))
 }
 
-/// What a citation has in common with another of the same thing: the name both
-/// go by, the address, or for something printed all that is said of it.
-pub fn keys(cited: &Ref<'_>, citations: &HashMap<String, String>) -> Keys {
-    let mut keys: Keys = cited
+/// What each of the things in a citation has in common with another citation of
+/// the same: the name both go by, the address, or for something printed all that
+/// is said of it.
+pub fn keys(cited: &Ref<'_>, citations: &HashMap<String, String>) -> Vec<Keys> {
+    let name: Keys = cited
         .name
         .filter(|name| !name.is_empty())
         .map(|name| format!("name:{name}"))
@@ -188,22 +203,25 @@ pub fn keys(cited: &Ref<'_>, citations: &HashMap<String, String>) -> Keys {
     let content = cited
         .content
         .or_else(|| citations.get(cited.name?).map(String::as_str));
-    let Some(content) = content else { return keys };
-    for t in templates(content) {
-        if quotations::SHORT.contains(&t.name.as_str()) {
-            keys.insert(short(&t));
-        } else if t.name.starts_with("cit") {
-            keys.extend(match t.get("url").filter(|url| !url.is_empty()) {
-                Some(url) => {
-                    let url = url.split_once("://").map_or(url, |(_, rest)| rest);
-                    let url = url.trim_start_matches("www.").trim_end_matches('/');
-                    Some(format!("url:{url}"))
-                }
-                None => printed(&t),
-            });
-        }
+    let mut each = Vec::new();
+    for t in content.into_iter().flat_map(templates) {
+        let key = if quotations::SHORT.contains(&t.name.as_str()) {
+            Some(short(&t))
+        } else if !t.name.starts_with("cit") {
+            continue;
+        } else if let Some(url) = t.get("url").filter(|url| !url.is_empty()) {
+            let url = url.split_once("://").map_or(url, |(_, rest)| rest);
+            let url = url.trim_start_matches("www.").trim_end_matches('/');
+            Some(format!("url:{url}"))
+        } else {
+            printed(&t)
+        };
+        each.push(name.iter().cloned().chain(key).collect());
     }
-    keys
+    if each.is_empty() {
+        each.push(name);
+    }
+    each
 }
 
 /// All that a citation says of something with no address, or nothing where
@@ -225,12 +243,7 @@ fn printed(citation: &Template) -> Option<String> {
 
 /// A citation by author and year, whatever the page.
 pub fn short(template: &Template) -> String {
-    let said: Vec<&str> = template
-        .fields
-        .iter()
-        .filter(|(key, _)| key.bytes().all(|b| b.is_ascii_digit()))
-        .map(|(_, value)| value.as_str())
-        .collect();
+    let said: Vec<&str> = template.unnamed().collect();
     format!("short:{}", said.join("|")).to_lowercase()
 }
 
@@ -406,6 +419,14 @@ impl Template {
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.as_str())
     }
+
+    /// The values that have a position and no name.
+    pub fn unnamed(&self) -> impl Iterator<Item = &str> {
+        self.fields
+            .iter()
+            .filter(|(key, _)| key.bytes().all(|b| b.is_ascii_digit()))
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 /// Every template in `source`, those inside others included.
@@ -493,7 +514,7 @@ pub struct Ref<'a> {
     pub whole: &'a str,
     pub name: Option<&'a str>,
     /// `None` for `<ref name="x"/>`, which points at a definition elsewhere.
-    content: Option<&'a str>,
+    pub content: Option<&'a str>,
 }
 
 pub fn refs(source: &str) -> Vec<Ref<'_>> {
@@ -699,7 +720,7 @@ mod tests {
     fn printed_articles_are_told_apart_by_all_that_is_said_of_them() {
         let keys = |said: &str| {
             let source = format!("<ref>{{{{cite magazine|magazine=Q|{said}}}}}</ref>");
-            keys(&refs(&source)[0], &HashMap::new())
+            keys(&refs(&source)[0], &HashMap::new()).remove(0)
         };
         let kent = "author=Nick Kent|date=July 1997";
         assert_eq!(keys(kent), keys("date=July 1997 | author = Nick Kent"));
@@ -724,8 +745,14 @@ mod tests {
         let source = "{{Infobox album|name=Load|artist=[[Metallica]]}}\
             <ref>{{cite AV media notes|title=Notes|work=''Load'' (booklet)}}</ref>\
             <ref>{{cite web|url=http://m.example|publisher=[[Metallica]]}}</ref>\
-            <ref>{{cite web|url=http://n.example|work=''[[NME]]''}}</ref>";
-        assert_eq!(works(source), HashSet::from(["NME".to_string()]));
+            <ref>{{cite book|title=Load: The Making|work=music}}</ref>\
+            <ref>{{cite web|url=http://n.example|work=''[[NME]]''}}</ref>\
+            <ref>{{cite magazine|periodical=The Wire}}</ref>\
+            <ref>{{cite encyclopedia|encyclopedia=Grove Online}}</ref>\
+            <ref>{{cite book|title=The Rough Guide: Rock|publisher=Penguin}}</ref>";
+        let mut works: Vec<String> = works(source).into_iter().collect();
+        works.sort();
+        assert_eq!(works, ["Grove", "NME", "Penguin", "Rough Guide", "Wire"]);
     }
 
     #[test]

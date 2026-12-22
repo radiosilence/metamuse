@@ -103,7 +103,10 @@ fn review(written: Written) -> Option<Review> {
             .published_on
             .and_then(|on| jiff::fmt::rfc2822::parse(&on).ok())
             .map(|at| at.date().to_string()),
-        excerpt: text.as_deref().map(|t| excerpt(&unmarked(t), EXCERPT)),
+        excerpt: text
+            .as_deref()
+            .map(|t| excerpt(&unmarked(t), EXCERPT))
+            .filter(|excerpt| !excerpt.is_empty()),
         text,
         licence: written.license_id,
     })
@@ -253,6 +256,10 @@ mod tests {
             Some("Classic The fact that OK Computer is considered a great record. It is.")
         );
         assert_eq!(review.text.as_deref(), Some(text));
+        // Nothing but a picture.
+        let written = serde_json::json!({"id": "1", "text": "![Sleeve](http://x/s.jpg)"});
+        let written = serde_json::from_value(written).expect("a review");
+        assert_eq!(super::review(written).and_then(|r| r.excerpt), None);
     }
 
     #[test]
