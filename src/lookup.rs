@@ -481,6 +481,9 @@ impl Service {
             };
             all.name = all.name.or(found.name);
             all.disambiguation = all.disambiguation.or(found.disambiguation);
+            if all.artists.is_empty() {
+                all.artists = found.artists;
+            }
             for genre in found.genres {
                 // `post-rock` and `Post Rock`.
                 if !all.genres.iter().any(|held| fold(held) == fold(&genre)) {

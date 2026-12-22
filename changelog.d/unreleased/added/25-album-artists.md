@@ -1,0 +1,1 @@
+- **Album artists.** An album's `artists` are those it is credited to, each with the MusicBrainz id, the name as printed and the words that join it to the next.

@@ -53,6 +53,7 @@ Only the pods named in `callers` can connect. `published: { hostname, key }` pub
     retryAfterMs
     album {
       title
+      artists { mbid name joinPhrase }
       descriptions { text source url licence }
       images { url thumbnailUrl kind source }
       reviews { publication rating score best excerpt author url }
@@ -87,7 +88,7 @@ Over GET, a complete answer carries an `ETag` and a `Cache-Control` that runs un
 
 | Source | Gives |
 |---|---|
-| MusicBrainz | Names, genres, links, and the search that turns a name into an id |
+| MusicBrainz | Names, the artists an album is credited to, genres, links, and the search that turns a name into an id |
 | Wikidata | Which article, pictures, Deezer page, Apple artist and Discogs page belong to an id |
 | Wikipedia | Biographies and descriptions, controversies, and the scores in an album's table of reviews, with what critics are quoted as saying |
 | Wikimedia Commons | Photographs said to depict the artist, with author and licence |

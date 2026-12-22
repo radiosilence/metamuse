@@ -1,4 +1,4 @@
-//! MusicBrainz: names, genres, links to everything else, and the search that
+//! MusicBrainz: names, who albums are by, genres, links to everything else, and the search that
 //! turns a caller's words into an id.
 
 use futures_util::future::BoxFuture;
@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use super::{Answers, Source, Subject, filled};
-use crate::model::{Candidate, Found, Ids, Kind, Link, Query, fold, mbid};
+use crate::model::{Candidate, Credited, Found, Ids, Kind, Link, Query, fold, mbid};
 use crate::net::{FetchError, Net};
 
 pub const HOST: &str = "musicbrainz.org";
@@ -34,6 +34,8 @@ struct Entity {
     #[serde(alias = "title")]
     name: String,
     disambiguation: Option<String>,
+    #[serde(rename = "artist-credit", default)]
+    credit: Vec<Credit>,
     #[serde(default)]
     genres: Vec<Genre>,
     #[serde(default)]
@@ -66,7 +68,7 @@ impl Source for MusicBrainz {
     }
 
     fn revision(&self) -> i64 {
-        2
+        3
     }
 
     fn host(&self) -> &'static str {
@@ -77,12 +79,12 @@ impl Source for MusicBrainz {
         Box::pin(async move {
             let mut answers = Vec::with_capacity(subjects.len());
             for subject in subjects {
-                let entity = match subject.kind {
-                    Kind::Artist => "artist",
-                    Kind::Album => "release-group",
+                let (entity, inc) = match subject.kind {
+                    Kind::Artist => ("artist", "url-rels genres"),
+                    Kind::Album => ("release-group", "url-rels genres artist-credits"),
                 };
                 let path = format!("/ws/2/{entity}/{}", subject.mbid);
-                let query = [("inc", "url-rels genres"), ("fmt", "json")];
+                let query = [("inc", inc), ("fmt", "json")];
                 let answer: Option<Entity> = net.get(HOST, &path, &query).await?;
                 answers.push(answer.map(|entity| {
                     let id = entity.id.as_deref().and_then(mbid);
@@ -128,6 +130,7 @@ fn found(entity: Entity) -> Found {
             discogs_master,
             ..Ids::default()
         },
+        artists: entity.credit.into_iter().map(credited_to).collect(),
         genres: genres
             .into_iter()
             .take(MAX_GENRES)
@@ -135,6 +138,15 @@ fn found(entity: Entity) -> Found {
             .collect(),
         links,
         ..Found::default()
+    }
+}
+
+fn credited_to(credit: Credit) -> Credited {
+    Credited {
+        mbid: credit.artist.and_then(|artist| mbid(&artist.id)),
+        name: credit.name,
+        // Not trimmed: its spaces are part of the credit.
+        join_phrase: credit.joinphrase.filter(|phrase| !phrase.is_empty()),
     }
 }
 
@@ -631,6 +643,33 @@ mod tests {
         assert!(credited(&credit, &fold("Brian Eno and David Byrne")));
         assert!(credited(&credit, &fold("David Byrne")));
         assert!(!credited(&credit, &fold("Brian")));
+    }
+
+    #[test]
+    fn an_album_says_who_it_is_by_as_printed() {
+        let entity = serde_json::json!({
+            "title": "Everything That Happens Will Happen Today",
+            "artist-credit": [
+                {"name": "David Byrne", "joinphrase": " & ",
+                 "artist": {"id": "D4659EFB-B8EB-4F03-95E9-F69CE35967A9", "name": "David Byrne"}},
+                {"name": "Eno", "joinphrase": "",
+                 "artist": {"id": "ff95eb47-41c4-4f7f-a104-cdc30f02e872", "name": "Brian Eno"}}
+            ]
+        });
+        let artists = found(serde_json::from_value(entity).unwrap()).artists;
+        let credit: String = artists
+            .iter()
+            .flat_map(|a| [a.name.as_str(), a.join_phrase.as_deref().unwrap_or("")])
+            .collect();
+        assert_eq!(credit, "David Byrne & Eno");
+        let ids: Vec<Option<&str>> = artists.iter().map(|a| a.mbid.as_deref()).collect();
+        assert_eq!(
+            ids,
+            [
+                Some("d4659efb-b8eb-4f03-95e9-f69ce35967a9"),
+                Some("ff95eb47-41c4-4f7f-a104-cdc30f02e872")
+            ]
+        );
     }
 
     #[test]
