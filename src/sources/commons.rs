@@ -1,6 +1,8 @@
 //! Wikimedia Commons: photographs of an artist, each with its author and
 //! licence. The photograph and logo Wikidata chose come first, then the files
-//! whose structured data says that they depict the artist.
+//! whose structured data says that they depict the artist. These are two
+//! sources, so that a search that fails, as they do when Commons is busy, does
+//! not take the chosen photograph with it.
 //!
 //! The files directly in an artist's category are asked for only where few are
 //! said to depict them. Commons sorts a large category into smaller ones, which
@@ -13,7 +15,7 @@ use futures_util::future::BoxFuture;
 use serde_json::Value;
 
 use super::{Answers, Source, Subject, bare, filled, holds, plain, wikimedia};
-use crate::model::{Found, Image, ImageKind, Kind};
+use crate::model::{Found, Ids, Image, ImageKind, Kind};
 use crate::net::Net;
 
 const HOST: &str = "commons.wikimedia.org";
@@ -64,9 +66,10 @@ const NOT_IN_PERSON: [&str; 27] = [
     "trademark",
 ];
 
-pub struct Commons;
+/// The photograph and logo that Wikidata names.
+pub struct Chosen;
 
-impl Source for Commons {
+impl Source for Chosen {
     fn name(&self) -> &'static str {
         "commons"
     }
@@ -92,20 +95,47 @@ impl Source for Commons {
         Box::pin(async move {
             let mut answers = Vec::with_capacity(subjects.len());
             for subject in subjects {
-                let ids = &subject.ids;
-                let logo = ids.logo.as_deref();
-                let mut images: Vec<Image> = Vec::new();
-                let chosen: Vec<String> = [&ids.photo, &ids.logo]
-                    .into_iter()
-                    .flatten()
-                    .map(|name| format!("File:{name}"))
-                    .collect();
-                if !chosen.is_empty() {
-                    let pages = files(net, &[("titles", &chosen.join("|"))]).await?;
+                let titles = chosen(&subject.ids);
+                let mut images = Vec::new();
+                if !titles.is_empty() {
+                    let pages = files(net, &[("titles", &titles.join("|"))]).await?;
+                    let logo = subject.ids.logo.as_deref();
                     images.extend(pages.iter().filter_map(|p| image(p, logo)));
                     // The API answers in its own order.
                     images.sort_by_key(|i| i.kind == ImageKind::Logo);
                 }
+                answers.push(pictured(images));
+            }
+            Ok(answers)
+        })
+    }
+}
+
+/// The other photographs of an artist.
+pub struct Photographs;
+
+impl Source for Photographs {
+    fn name(&self) -> &'static str {
+        "commons_photographs"
+    }
+
+    fn host(&self) -> &'static str {
+        HOST
+    }
+
+    fn kinds(&self) -> &'static [Kind] {
+        &[Kind::Artist]
+    }
+
+    fn needs(&self) -> &'static [&'static str] {
+        &["wikidata"]
+    }
+
+    fn fetch<'a>(&'a self, net: &'a Net, subjects: &'a [Subject]) -> BoxFuture<'a, Answers> {
+        Box::pin(async move {
+            let mut answers = Vec::with_capacity(subjects.len());
+            for subject in subjects {
+                let ids = &subject.ids;
                 let category = ids.commons_category.as_deref();
                 let name = category.or(ids.wikipedia.as_deref()).unwrap_or_default();
                 let mut described = Vec::new();
@@ -120,7 +150,7 @@ impl Source for Commons {
                         ("gsrlimit", "50"),
                     ];
                     described = files(net, &query).await?;
-                    described.retain(|p| depicts(p, item, name) && image(p, logo).is_some());
+                    described.retain(|p| depicts(p, item, name) && image(p, None).is_some());
                 }
                 let mut undescribed = Vec::new();
                 if let Some(category) = category
@@ -135,21 +165,31 @@ impl Source for Commons {
                     undescribed = files(net, &query).await?;
                     undescribed.retain(|p| photographic(p, category));
                 }
-                let pages = [varied(described, name), varied(undescribed, name)].concat();
-                for found in pages.iter().filter_map(|p| image(p, logo)) {
-                    if !images.iter().any(|i| i.url == found.url) {
-                        images.push(found);
-                    }
-                }
-                images.truncate(MAX_IMAGES);
-                answers.push((!images.is_empty()).then(|| Found {
-                    images,
-                    ..Found::default()
-                }));
+                let chosen = chosen(ids);
+                let mut pages = [varied(described, name), varied(undescribed, name)].concat();
+                pages.retain(|p| !chosen.iter().any(|title| p["title"] == **title));
+                let images = pages.iter().filter_map(|p| image(p, None));
+                answers.push(pictured(images.take(MAX_IMAGES - chosen.len()).collect()));
             }
             Ok(answers)
         })
     }
+}
+
+/// The titles of the files that Wikidata names.
+fn chosen(ids: &Ids) -> Vec<String> {
+    [&ids.photo, &ids.logo]
+        .into_iter()
+        .flatten()
+        .map(|name| format!("File:{name}"))
+        .collect()
+}
+
+fn pictured(images: Vec<Image>) -> Option<Found> {
+    (!images.is_empty()).then(|| Found {
+        images,
+        ..Found::default()
+    })
 }
 
 async fn files(net: &Net, which: &[(&str, &str)]) -> Result<Vec<Value>, crate::net::FetchError> {
@@ -163,8 +203,9 @@ async fn files(net: &Net, which: &[(&str, &str)]) -> Result<Vec<Value>, crate::n
     ];
     query.extend(which);
     let mut body = wikimedia::get(net, HOST, &query).await?;
-    Ok(match body["query"]["pages"].take() {
-        Value::Array(pages) => pages,
+    let pages = body.pointer_mut("/query/pages").map(Value::take);
+    Ok(match pages {
+        Some(Value::Array(pages)) => pages,
         _ => Vec::new(),
     })
 }
@@ -377,6 +418,8 @@ mod tests {
         // No statements at all come as a list.
         assert!(taken("Low live 2011.jpg", json!([])));
         assert!(!taken("Setlist.jpg", json!([])));
+        let unaccented = file("Sigur Ros live 2005.jpg", "Sigur Rós", json!([]));
+        assert!(photographic(&unaccented, "Sigur Rós"));
         let live = file("Poster Children live.jpg", "Poster Children", json!([]));
         assert!(photographic(&live, "Poster Children"));
         // Somebody has said what it is of, and not that it is of them.

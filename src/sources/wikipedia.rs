@@ -12,13 +12,15 @@ use serde_json::Value;
 
 use super::wikitext::Noted;
 use super::{Answers, Source, Subject, bare, holds, wikimedia, wikitext, words};
-use crate::model::{Controversy, Found, Kind, Text};
+use crate::model::{Controversy, Found, Kind, Text, fold};
 use crate::net::{FetchError, Net};
 
 const HOST: &str = "en.wikipedia.org";
 const NAME: &str = "Wikipedia";
 /// The most articles Wikipedia gives the openings of at once.
 const MAX_LINKED: usize = 20;
+/// The most articles on one side of an artist read for controversies.
+const MAX_ASPECTS: usize = 3;
 /// What a heading calls a dispute of the artist's own, wherever it is in it.
 const DISPUTES: [&str; 9] = [
     "controvers",
@@ -116,7 +118,8 @@ async fn whole(net: &Net, title: &str) -> Result<Value, FetchError> {
         ("titles", title),
     ];
     let mut body = wikimedia::get(net, HOST, &query).await?;
-    Ok(body["query"]["pages"][0].take())
+    let page = body.pointer_mut("/query/pages/0").map(Value::take);
+    Ok(page.unwrap_or_default())
 }
 
 fn article(page: &Value) -> Option<Found> {
@@ -183,7 +186,8 @@ fn controversy(page: &Value, heading: &str, text: String, anchor: &str) -> Optio
 async fn elsewhere(net: &Net, page: &Value, held: &mut Vec<Controversy>) -> Result<(), FetchError> {
     let artist = page["title"].as_str().unwrap_or_default();
     let noted = wikitext::noted(markup(page));
-    let (given, others) = disputes(&noted, artist);
+    let written = sections(page["extract"].as_str().unwrap_or_default());
+    let (given, others) = disputes(&noted, &written, artist);
     if !others.is_empty() {
         // Those given are asked for too, since two titles can lead to one
         // article.
@@ -207,32 +211,59 @@ async fn elsewhere(net: &Net, page: &Value, held: &mut Vec<Controversy>) -> Resu
         let body = wikimedia::get(net, HOST, &query).await?;
         held.extend(openings(&body["query"], &given, &others, artist));
     }
-    if held.is_empty()
-        && let Some(title) = noted
-            .iter()
-            .flat_map(|section| &section.articles)
-            .find(|title| aspect(title, artist))
-    {
-        let page = whole(net, title).await?;
-        // The title may lead elsewhere.
-        if page["title"]
-            .as_str()
-            .is_some_and(|title| aspect(title, artist))
-        {
-            held.extend(controversies(&page));
+    if held.is_empty() {
+        for title in aspects(&noted, artist) {
+            let page = whole(net, title).await?;
+            // The title may lead elsewhere.
+            if page["title"]
+                .as_str()
+                .is_some_and(|title| aspect(title, artist))
+            {
+                held.extend(controversies(&page));
+            }
+            if !held.is_empty() {
+                break;
+            }
         }
     }
     Ok(())
 }
 
-/// The articles on an artist's controversies named in notes: those in sections
-/// that are given anyway, and the others.
-fn disputes<'a>(noted: &'a [Noted], artist: &str) -> (Vec<&'a str>, Vec<&'a str>) {
+/// The articles named in notes on one side of the artist, in order.
+fn aspects<'a>(noted: &'a [Noted], artist: &str) -> Vec<&'a str> {
+    let mut titles: Vec<&str> = Vec::new();
+    for title in noted.iter().flat_map(|section| &section.articles) {
+        if aspect(title, artist) && !titles.contains(&title.as_str()) {
+            titles.push(title);
+        }
+    }
+    titles.truncate(MAX_ASPECTS);
+    titles
+}
+
+/// The articles on an artist's controversies named in notes: those summarised
+/// in sections that are given anyway, and the others. A section can be a note
+/// and nothing else, so what is `written` in each is looked at.
+fn disputes<'a>(
+    noted: &'a [Noted],
+    written: &[Section<'_>],
+    artist: &str,
+) -> (Vec<&'a str>, Vec<&'a str>) {
+    let summarised = |noted: &Noted| {
+        written.iter().enumerate().any(|(i, section)| {
+            let inside = written[i + 1..]
+                .iter()
+                .take_while(|s| s.level > section.level);
+            section.level == noted.level
+                && fold(section.heading) == fold(&noted.heading)
+                && (!section.text.is_empty() || inside.into_iter().any(|s| !s.text.is_empty()))
+        })
+    };
     let headings: Vec<_> = noted.iter().map(|s| (s.level, &*s.heading)).collect();
     let ranges = disputed(&headings);
     let (mut given, mut others) = (Vec::new(), Vec::new());
     for (i, section) in noted.iter().enumerate() {
-        let into = if ranges.iter().any(|range| range.contains(&i)) {
+        let into = if ranges.iter().any(|range| range.contains(&i)) && summarised(section) {
             &mut given
         } else {
             &mut others
@@ -280,9 +311,16 @@ fn openings(query: &Value, given: &[&str], others: &[&str], artist: &str) -> Vec
 /// Whether an article is about a controversy of the artist's, by its title. A
 /// record can be called "Controversy", and has its artist in brackets.
 fn own_dispute(title: &str, artist: &str) -> bool {
-    let subject = bare(title);
-    holds(subject, artist)
-        && (controversial(subject, &[]) || subject.to_lowercase().starts_with("trial of "))
+    let subject = bare(title).to_lowercase();
+    // What is held against the artist is not held against anybody else.
+    let name = bare(artist).to_lowercase();
+    let own = match subject.split_once(&format!("against {name}")) {
+        Some((before, after)) if !after.starts_with(char::is_alphanumeric) => {
+            format!("{before}{name}{after}")
+        }
+        _ => subject.clone(),
+    };
+    holds(&subject, artist) && (controversial(&own, &[]) || subject.starts_with("trial of "))
 }
 
 fn aspect(title: &str, artist: &str) -> bool {
@@ -503,6 +541,10 @@ mod tests {
             ),
             ("Trial of Michael Jackson", "Michael Jackson"),
             ("Joni Mitchell blackface controversy", "Joni Mitchell"),
+            (
+                "Sexual assault allegations against Kanye West",
+                "Kanye West",
+            ),
         ] {
             assert!(own_dispute(title, artist), "{title}");
         }
@@ -515,6 +557,7 @@ mod tests {
             ("Murder of John Lennon", "John Lennon"),
             ("Kanye West–Taylor Swift feud", "Taylor Swift"),
             ("Michael Jackson", "Michael Jackson"),
+            ("Kanye West allegations against Adidas", "Kanye West"),
         ] {
             assert!(!own_dispute(title, artist), "{title}");
         }
@@ -531,11 +574,44 @@ mod tests {
              == Controversies ==\nLong.\n=== School ===\n{{main|Ann Ode–School controversy}}\n\
              == 1999–2001: Third ==\n{{main|Third (album)|Ann Ode flag controversy}}",
         );
-        let (given, others) = disputes(&noted, "Ann Ode");
+        let written = sections(
+            "== Name ==\nShort.\n== Controversies ==\nLong.\n=== School ===\nIt was a school.\n\
+             == 1999–2001: Third ==\nLong.",
+        );
+        let (given, others) = disputes(&noted, &written, "Ann Ode");
         assert_eq!(given, ["Ann Ode–School controversy"]);
         assert_eq!(
             others,
             ["Ann Ode school controversy", "Ann Ode flag controversy"]
+        );
+    }
+
+    #[test]
+    fn a_section_with_only_a_note_leaves_the_controversy_to_its_article() {
+        let noted = wikitext::noted(
+            "== Controversies ==\n=== School ===\n{{main|Ann Ode school controversy}}\n\
+             === Flag ===\n{{main|Ann Ode flag controversy}}\nIt was red.",
+        );
+        let written = sections("== Controversies ==\n=== School ===\n=== Flag ===\nIt was red.");
+        let (given, others) = disputes(&noted, &written, "Ann Ode");
+        assert_eq!(given, ["Ann Ode flag controversy"]);
+        assert_eq!(others, ["Ann Ode school controversy"]);
+    }
+
+    #[test]
+    fn each_side_of_an_artist_is_read_once_and_only_so_many() {
+        let noted = wikitext::noted(
+            "== Life ==\n{{main|Personal life of Ann Ode}}\n== Image ==\n\
+             {{main|Public image of Ann Ode|Personal life of Ann Ode}}\n\
+             == Views ==\n{{see also|Views of Bob|Political views of Ann Ode|Views of Ann Ode}}",
+        );
+        assert_eq!(
+            aspects(&noted, "Ann Ode"),
+            [
+                "Personal life of Ann Ode",
+                "Public image of Ann Ode",
+                "Political views of Ann Ode"
+            ]
         );
     }
 

@@ -28,14 +28,45 @@ fn checked(net: &Net, host: &str, body: Option<Value>) -> Result<Value, FetchErr
         return Ok(body);
     };
     let reason = error["info"].as_str().unwrap_or("unexplained").to_string();
-    Err(match error["code"].as_str() {
-        Some("maxlag" | "ratelimited" | "readonly" | "cirrussearch-too-busy-error") => {
-            net.refused(host, reason)
-        }
-        Some(code) if code.starts_with("internal_api_error") => net.refused(host, reason),
-        _ => FetchError::Rejected {
+    Err(if error["code"].as_str().is_some_and(passes) {
+        net.refused(host, reason)
+    } else {
+        FetchError::Rejected {
             host: host.to_string(),
             reason,
-        },
+        }
     })
+}
+
+/// Whether an error is of the moment, and not of what was asked.
+fn passes(code: &str) -> bool {
+    const PASSING: [&str; 5] = [
+        "maxlag",
+        "ratelimited",
+        "readonly",
+        "cirrussearch-too-busy-error",
+        "cirrussearch-backend-error",
+    ];
+    PASSING.contains(&code) || code.starts_with("internal_api_error")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn an_error_that_will_pass_is_worth_asking_again() {
+        let net = Net::new().expect("a client");
+        let transient = |code| {
+            let body = json!({"error": {"code": code, "info": "why"}});
+            checked(&net, "commons.wikimedia.org", Some(body))
+                .expect_err("an error")
+                .is_transient()
+        };
+        assert!(transient("cirrussearch-backend-error"));
+        assert!(transient("cirrussearch-too-busy-error"));
+        assert!(transient("internal_api_error_DBQueryError"));
+        assert!(!transient("badvalue"));
+    }
 }

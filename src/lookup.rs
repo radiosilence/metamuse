@@ -473,7 +473,12 @@ impl Service {
             all.disambiguation = all.disambiguation.or(found.disambiguation);
             all.genres.extend(found.genres);
             all.texts.extend(found.texts);
-            all.images.extend(found.images);
+            for image in found.images {
+                // Two sources can lead to one file.
+                if !all.images.iter().any(|held| held.url == image.url) {
+                    all.images.push(image);
+                }
+            }
             all.motion.extend(found.motion);
             all.reviews.extend(found.reviews);
             all.controversies.extend(found.controversies);
