@@ -6,11 +6,12 @@
 //! Rolling Stone and The A.V. Club describe themselves on every page. Each
 //! site's `robots.txt` is followed.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
 use serde_json::Value;
+use unicode_normalization::UnicodeNormalization;
 
 use super::{Answers, DAY, Source, Subject, excerpt, plain};
 use crate::model::{Excerpt, Found, Kind};
@@ -54,7 +55,7 @@ impl Preview {
         if let Some(allowed) = held(&self.robots.lock()) {
             return Ok(allowed);
         }
-        let written = known(net.site(self.host, "/robots.txt").await)?;
+        let written = known(net, self.host, net.site(self.host, "/robots.txt").await)?;
         let robots = Robots::read(&written.unwrap_or_default());
         let allowed = robots.allow(path);
         *self.robots.lock() = Some((Instant::now(), robots));
@@ -62,9 +63,22 @@ impl Preview {
     }
 }
 
-/// A page that is refused is no more there than one that is gone.
-fn known(page: Result<Option<String>, FetchError>) -> Result<Option<String>, FetchError> {
+/// What a publication sent. A page that has moved to a site that is not listed
+/// is no more there than one that is gone, but one that is refused may be there
+/// tomorrow.
+fn known(
+    net: &Net,
+    host: &str,
+    page: Result<Option<String>, FetchError>,
+) -> Result<Option<String>, FetchError> {
     match page {
+        Err(FetchError::Rejected { reason, .. })
+            if ["401", "402", "403"]
+                .iter()
+                .any(|code| reason.starts_with(code)) =>
+        {
+            Err(net.refused(host, reason))
+        }
         Err(FetchError::Rejected { .. }) => Ok(None),
         page => page,
     }
@@ -87,10 +101,6 @@ impl Source for Preview {
         &["wikipedia"]
     }
 
-    fn fresh_for(&self) -> Duration {
-        180 * DAY
-    }
-
     fn fetch<'a>(&'a self, net: &'a Net, subjects: &'a [Subject]) -> BoxFuture<'a, Answers> {
         Box::pin(async move {
             let mut answers = Vec::with_capacity(subjects.len());
@@ -106,7 +116,7 @@ impl Source for Preview {
                     if !self.may_read(net, path).await? {
                         continue;
                     }
-                    let page = known(net.site(self.host, path).await)?;
+                    let page = known(net, self.host, net.site(self.host, path).await)?;
                     if let Some(text) = page.as_deref().and_then(says) {
                         excerpts.push(Excerpt {
                             url: url.clone(),
@@ -124,38 +134,61 @@ impl Source for Preview {
     }
 }
 
-/// Where a review is at `host`, if it is there. An archived copy's original is
-/// asked for, since most sites have moved their old pages and not removed them.
+/// Where a review is at `host`, if it is there.
 fn path<'a>(url: &'a str, host: &str) -> Option<&'a str> {
-    let bare = |url: &'a str| {
-        url.strip_prefix("https://")
-            .or_else(|| url.strip_prefix("http://"))
-    };
+    let (site, path) = page(url)?;
+    let is_here = site.eq_ignore_ascii_case(host.strip_prefix("www.").unwrap_or(host));
+    (is_here && path.len() > 1 && !path.contains(|c: char| c.is_whitespace() || c.is_control()))
+        .then_some(path)
+}
+
+/// The site and the path of an address, or of the original where it is that of
+/// an archived copy, since most sites have moved their old pages and not removed
+/// them.
+fn page(url: &str) -> Option<(&str, &str)> {
+    let bare = |url| str::strip_prefix(url, "https://").or_else(|| url.strip_prefix("http://"));
     let mut rest = bare(url)?;
     if let Some(archived) = rest.strip_prefix("web.archive.org/web/") {
         rest = bare(archived.split_once('/')?.1)?;
     }
     let (site, path) = rest.split_at(rest.find('/')?);
     let site = site.strip_prefix("www.").unwrap_or(site);
-    let path = path.split('#').next()?;
-    let is_here = site.eq_ignore_ascii_case(host.strip_prefix("www.").unwrap_or(host));
-    (is_here && path.len() > 1 && !path.contains(|c: char| c.is_whitespace() || c.is_control()))
-        .then_some(path)
+    Some((site, path.split('#').next()?))
+}
+
+/// Whether two addresses are of one page.
+pub fn is_same_page(one: &str, other: &str) -> bool {
+    let same = |((site, path), (other_site, other_path)): ((&str, &str), (&str, &str))| {
+        site.eq_ignore_ascii_case(other_site)
+            && path.trim_end_matches('/') == other_path.trim_end_matches('/')
+    };
+    one == other || page(one).zip(page(other)).is_some_and(same)
 }
 
 /// What a page says of the review on it, a sentence or two at most.
 fn says(html: &str) -> Option<String> {
-    let described = ["og:description", "description"]
+    let data = data(html);
+    // An old address may lead to a list of reviews, which describes itself too.
+    if !data.iter().any(is_article) {
+        return None;
+    }
+    let (cut, whole): (Vec<_>, Vec<_>) = ["og:description", "description"]
         .into_iter()
         .filter_map(|name| meta(html, name))
         .map(|text| readable(&text))
-        .find(|text| !text.is_empty());
-    let text = match described {
-        Some(text) if !is_cut(&text) => text,
-        // Cut short, so how the review begins is better, where it is given.
-        cut => body(html).map(|text| readable(&text)).or(cut)?,
-    };
-    opening(&text).filter(|text| text.chars().count() >= SHORTEST)
+        .partition(|text| is_cut(text));
+    // How the review begins is better than a description cut short.
+    let begins = data
+        .iter()
+        .find_map(review_body)
+        .map(|text| readable(&text));
+    whole.into_iter().chain(begins).chain(cut).find_map(|text| {
+        // An article on several records, of which this is only one.
+        let is_column = ["the rest of", "this week's", "this week’s"]
+            .iter()
+            .any(|sign| text.contains(sign));
+        opening(&text).filter(|text| !is_column && text.chars().count() >= SHORTEST)
+    })
 }
 
 fn is_cut(text: &str) -> bool {
@@ -167,9 +200,10 @@ fn opening(text: &str) -> Option<String> {
     let mut kept = String::new();
     for sentence in sentences(text) {
         // For whoever sees the preview, and nothing of the record.
-        let is_aside = ["Read our ", "Read the ", "Read more", "Check out "]
-            .iter()
-            .any(|aside| sentence.starts_with(aside));
+        let is_aside = (sentence.starts_with("Read ") && sentence.contains("review"))
+            || ["Read more", "Check out "]
+                .iter()
+                .any(|aside| sentence.starts_with(aside));
         if is_aside {
             continue;
         }
@@ -219,8 +253,8 @@ fn readable(markup: &str) -> String {
         text.push_str(&rest[..at]);
         rest = &rest[at..];
         // The names `plain` knows are left to it.
-        let (c, len) = character(rest).unwrap_or(('&', 1));
-        text.push(c);
+        let (c, len) = character(rest).unwrap_or(("&".into(), 1));
+        text.push_str(&c);
         rest = &rest[len..];
     }
     text.push_str(rest);
@@ -228,30 +262,60 @@ fn readable(markup: &str) -> String {
 }
 
 /// The character that an entity at the start of `text` stands for, and the
-/// entity's length.
-fn character(text: &str) -> Option<(char, usize)> {
+/// entity's length. One that would be read as markup is given by its name.
+fn character(text: &str) -> Option<(String, usize)> {
     let end = text.find(';').filter(|end| *end <= 9)?;
     let entity = &text[1..end];
     let c = match entity {
-        "rsquo" => '’',
-        "lsquo" => '‘',
-        "rdquo" => '”',
-        "ldquo" => '“',
-        "mdash" => '—',
-        "ndash" => '–',
-        "hellip" => '…',
-        "eacute" => 'é',
-        _ => {
-            let number = entity.strip_prefix('#')?;
-            let code = match number.strip_prefix(['x', 'X']) {
-                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-                None => number.parse().ok()?,
-            };
-            // Left as it is where it would be read as markup.
-            char::from_u32(code).filter(|c| !matches!(c, '<' | '>' | '&'))?
-        }
+        "rsquo" => "’".into(),
+        "lsquo" => "‘".into(),
+        "rdquo" => "”".into(),
+        "ldquo" => "“".into(),
+        "mdash" => "—".into(),
+        "ndash" => "–".into(),
+        "hellip" => "…".into(),
+        "apos" => "'".into(),
+        "pound" => "£".into(),
+        "euro" => "€".into(),
+        "oslash" => "ø".into(),
+        "Oslash" => "Ø".into(),
+        "aelig" => "æ".into(),
+        "AElig" => "Æ".into(),
+        "szlig" => "ß".into(),
+        _ => match entity.strip_prefix('#') {
+            Some(number) => {
+                let code = match number.strip_prefix(['x', 'X']) {
+                    Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                    None => number.parse().ok()?,
+                };
+                match char::from_u32(code)? {
+                    '&' => "&amp;".into(),
+                    '<' => "&lt;".into(),
+                    '>' => "&gt;".into(),
+                    c => c.to_string(),
+                }
+            }
+            None => accented(entity)?,
+        },
     };
     Some((c, end + 1))
+}
+
+/// A letter named with its accent, as `ouml`.
+fn accented(entity: &str) -> Option<String> {
+    let letter = entity.chars().next().filter(char::is_ascii_alphabetic)?;
+    let accent = match &entity[1..] {
+        "acute" => '\u{301}',
+        "grave" => '\u{300}',
+        "circ" => '\u{302}',
+        "tilde" => '\u{303}',
+        "uml" => '\u{308}',
+        "ring" => '\u{30a}',
+        "cedil" => '\u{327}',
+        "caron" => '\u{30c}',
+        _ => return None,
+    };
+    Some([letter, accent].into_iter().nfc().collect())
 }
 
 /// The content of the first `<meta>` with this name or property.
@@ -296,18 +360,37 @@ fn attributes(tag: &str) -> Vec<(&str, &str)> {
     found
 }
 
-/// The review itself, as a page gives it to search engines.
-fn body(html: &str) -> Option<String> {
-    html.split("<script").skip(1).find_map(|script| {
+/// What a page tells search engines of itself.
+fn data(html: &str) -> Vec<Value> {
+    let scripts = html.split("<script").skip(1).filter_map(|script| {
         let (tag, rest) = script.split_once('>')?;
-        if !tag.contains("application/ld+json") {
-            return None;
-        }
-        let data: Value = serde_json::from_str(rest.split_once("</script>")?.0).ok()?;
-        review_body(&data)
-    })
+        let data = rest.split_once("</script>")?.0;
+        tag.contains("application/ld+json")
+            .then(|| serde_json::from_str(data).ok())?
+    });
+    scripts.collect()
 }
 
+/// Whether anything here is a review or an article of some kind.
+fn is_article(data: &Value) -> bool {
+    let is_one = |kind: &Value| {
+        kind.as_str()
+            .is_some_and(|kind| kind == "Review" || kind.ends_with("Article"))
+    };
+    match data {
+        Value::Array(each) => each.iter().any(is_article),
+        Value::Object(fields) => {
+            let is_this = fields.get("@type").is_some_and(|kind| match kind {
+                Value::Array(kinds) => kinds.iter().any(is_one),
+                kind => is_one(kind),
+            });
+            is_this || fields.get("@graph").is_some_and(is_article)
+        }
+        _ => false,
+    }
+}
+
+/// The review itself.
 fn review_body(data: &Value) -> Option<String> {
     match data {
         Value::Array(each) => each.iter().find_map(review_body),
@@ -456,9 +539,64 @@ mod tests {
                 )
             );
         }
-        assert_eq!(says(&page("(Rough Trade)")), None);
+        let label = page("(Rough Trade)");
+        assert!(says(&label).is_some_and(|text| text.starts_with("I first")));
+        assert_eq!(says(&label.replace("reviewBody", "name")), None);
+        assert_eq!(
+            says(&page("Read Ann’s review of the album.")).as_deref(),
+            Some("I first heard them on a day of crushing bleakness. They made me feel better.")
+        );
+        let column = "The band return as enchanters - plus the rest of this week's new pop.";
+        assert_eq!(says(&page(column).replace("reviewBody", "name")), None);
+        let list = page("Reviews of the latest music, as well as lists and interviews.");
+        assert_eq!(
+            says(&list.replace("\"Review\"", "\"CollectionPage\"")),
+            None
+        );
         assert_eq!(says("<html>"), None);
         assert_eq!(says("<meta name=description content="), None);
+    }
+
+    #[test]
+    fn a_page_keeps_its_review_when_its_address_is_written_otherwise() {
+        let page = "http://www.zine.example/r/1";
+        for (other, same) in [
+            ("https://zine.example/r/1/", true),
+            (
+                "https://web.archive.org/web/2020/https://www.zine.example/r/1",
+                true,
+            ),
+            ("https://zine.example/r/2", false),
+            ("https://other.example/r/1", false),
+            ("", false),
+        ] {
+            assert_eq!(is_same_page(page, other), same, "{other}");
+        }
+    }
+
+    #[test]
+    fn entities_become_what_they_stand_for() {
+        assert_eq!(
+            readable(
+                "Bj&ouml;rk &#038; Nick&#8217;s &#x3C;b&#62; &amp; &Eacute;t&eacute; &bogus; &"
+            ),
+            "Björk & Nick’s <b> & Été &bogus; &"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_page_that_is_refused_is_not_taken_to_be_missing() {
+        let net = Net::against("http://127.0.0.1:9".into(), 0);
+        let rejected = |reason: &str| {
+            Err(FetchError::Rejected {
+                host: "www.nme.com".into(),
+                reason: reason.into(),
+            })
+        };
+        let read = |reason| known(&net, "www.nme.com", rejected(reason));
+        assert!(read("403 Forbidden").is_err_and(|e| e.is_transient()));
+        assert!(matches!(read("410 Gone"), Ok(None)));
+        assert!(matches!(read("redirected elsewhere"), Ok(None)));
     }
 
     #[test]

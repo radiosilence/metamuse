@@ -96,11 +96,12 @@ const POLICIES: &[Policy] = &[
     policy("api.discogs.com", 2100),
     // Names no limit. Each artist's pages are at a name of their own before it.
     policy("bandcamp.com", 1000),
-    // Publications, whose pages are for people: one now and then.
+    // Publications, whose pages are for people. Two name a delay in their
+    // robots.txt.
     policy("pitchfork.com", 3000),
     policy("www.theguardian.com", 3000),
-    policy("www.nme.com", 3000),
-    policy("www.slantmagazine.com", 3000),
+    policy("www.nme.com", 10_000),
+    policy("www.slantmagazine.com", 5000),
     policy("drownedinsound.com", 3000),
 ];
 
