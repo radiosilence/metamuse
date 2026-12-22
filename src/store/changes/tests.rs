@@ -176,6 +176,19 @@ fn an_upgrade_lists_only_what_it_changes_and_what_somebody_saw_unfinished() {
 }
 
 #[test]
+fn what_was_added_and_answered_while_somebody_asked_is_listed_for_them() {
+    let mut test = finished_test();
+    let mut position = start(&test.conn);
+    let work = Work::NewEntity {
+        kind: Kind::Artist,
+        mbid: RADIOHEAD.into(),
+    };
+    do_work(&mut test, work);
+    let finished = [(RADIOHEAD.into(), true)];
+    assert_eq!(follow(&test.conn, &mut position), finished);
+}
+
+#[test]
 fn a_reader_that_pages_while_answers_are_stored_misses_none() {
     let mut test = Test::new();
     let mbid = |n: usize| format!("{n:08}-0000-4000-8000-000000000000");

@@ -99,7 +99,7 @@ A program that keeps its own copy of answers can ask which have changed, in plac
 ```
 
 1. Ask for `changes { position }`, without `after`. That lists nothing and gives the position to begin from.
-2. Ask about everything held, as above.
+2. Ask about everything held, as above. Ask again about whatever is `PENDING` until it is not: past 5,000 new ones in an hour a caller is answered `PENDING` without anything being noted, so nothing would be listed. Whatever is `PARTIAL` can be left to the list.
 3. From then on, ask for the changes after the last position, until `more` is false, and ask again about those that are held.
 
 What changes several times is listed once, at its latest. Two things are listed: an answer that now says something else, and one that is now finished where the list or a lookup last said that it was not. `finished: false` means that some source has yet to answer, so a program that wants only whole answers can wait for the next listing. An answer that is renewed and says the same is not listed.

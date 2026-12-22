@@ -414,7 +414,7 @@ pub struct Limits {
 }
 
 const INSERT_ENTITY: &str =
-    "INSERT INTO entities (kind, mbid, name, asked_at, awaited) VALUES (?1, ?2, ?3, ?4, 1)
+    "INSERT INTO entities (kind, mbid, name, asked_at) VALUES (?1, ?2, ?3, ?4)
      ON CONFLICT (kind, mbid) DO UPDATE SET name = coalesce(excluded.name, name),
          asked_at = max(asked_at, excluded.asked_at)
      RETURNING id";
@@ -439,7 +439,10 @@ pub fn queue(
     for item in work {
         match item {
             Work::NewEntity { kind, mbid } => {
-                add_entity(tx, *kind, mbid, None, sources, priority, limits, now)?;
+                let id = add_entity(tx, *kind, mbid, None, sources, priority, limits, now)?;
+                // Idle work may have added it since the lookup found nothing.
+                changes::awaited(tx, id)?;
+                changes::note(tx, sources, id, false, now)?;
             }
             Work::NewRef(query) => {
                 make_room(tx, "refs", limits.refs)?;
