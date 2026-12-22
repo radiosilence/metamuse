@@ -4,6 +4,8 @@
 //! That is stored as JSON, one row for each source, so a source can learn a
 //! new field without a migration.
 
+use std::fmt;
+
 use async_graphql::{Enum, SimpleObject};
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
@@ -236,6 +238,18 @@ pub enum Query {
     Release {
         mbid: String,
     },
+}
+
+/// For the log. The titles sent with an artist's name are left out, since they
+/// are what a caller owns.
+impl fmt::Display for Query {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Artist { name, .. } => f.write_str(name),
+            Self::Album { artist, title } => write!(f, "{title} by {artist}"),
+            Self::Release { mbid } => write!(f, "release {mbid}"),
+        }
+    }
 }
 
 impl Query {

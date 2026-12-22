@@ -33,7 +33,7 @@ mise run check   # format, clippy, tests, actionlint, changelog, the Pulumi pack
 
 - **Every outgoing request goes through `net::Net`,** which paces each host and refuses one without an entry in `POLICIES`. Redirects are followed only to those hosts, archive.org and artists' pages at bandcamp.com. No source sleeps, retries or counts for itself.
 - **A lookup never waits for a source unless the caller passed `waitMs`.** It reads the store, queues what is missing, and answers.
-- **A job leaves its queue only when its answer, or the decision to give up on it, is stored,** in the same transaction. There is no in-progress state to recover after a crash. This relies on one worker for each source, so one process for each database.
+- **A job leaves its queue only when its answer, or the decision to give up on it, is stored,** in the same transaction. There is no in-progress state to recover after a crash. What the resolver was told by the searches of an unfinished name is kept in memory alone. This relies on one worker for each source, so one process for each database.
 - **Idle work is never queued and never delays anybody.** `src/idle.rs` reads what to do next from the store and asks through `Net::idle`, whose requests give way to a caller's. It leaves `asked_at` as it is, stores no refusal, and never makes a full table drop anything.
 - **Never guess who is meant.** Names match whole (`model::fold`) or not at all, and two matches are `AMBIGUOUS`. A caller's spelling is never stored as an entity's name.
 - **A failure is not an absence.** `failed` facts expire within hours and never replace an answer already held. A source that finds nothing after one it needs failed has failed too.

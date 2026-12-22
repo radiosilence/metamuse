@@ -281,26 +281,62 @@ fn studio(listed: Records) -> Vec<Candidate> {
         .collect()
 }
 
+/// What has been answered about a query so far. A try that is refused leaves it
+/// for the next, which goes on from there.
+#[derive(Default)]
+pub struct Told {
+    /// Of an artist's titles, how many have been searched for and named nobody.
+    titles: usize,
+    albums: Pages<AlbumHit>,
+    artists: Pages<ArtistHit>,
+}
+
+impl Told {
+    /// Greater after every request that was answered.
+    pub fn reached(&self) -> (usize, usize) {
+        (self.titles, self.albums.read + self.artists.read)
+    }
+}
+
+/// The results of one search, as far as they have been read.
+struct Pages<T> {
+    hits: Vec<T>,
+    read: usize,
+}
+
+impl<T> Default for Pages<T> {
+    fn default() -> Self {
+        Self {
+            hits: Vec::new(),
+            read: 0,
+        }
+    }
+}
+
 /// Looks a caller's words up. Only an exact name (as [`fold`] sees it) counts:
 /// text about another artist of a similar name is worse than none.
-pub async fn resolve(net: &Net, query: &Query) -> Result<Resolution, FetchError> {
+pub async fn resolve(net: &Net, query: &Query, told: &mut Told) -> Result<Resolution, FetchError> {
     match query {
         Query::Artist { name, albums } => {
-            for title in albums {
+            for title in albums.iter().skip(told.titles) {
                 let chosen = search(
                     net,
                     "/ws/2/release-group",
                     &record(name, title),
+                    &mut told.albums,
                     |hits, all| choose_by_album(name, title, hits, all),
                 )
                 .await?;
                 if matches!(chosen, Resolution::Found { .. }) {
                     return Ok(chosen);
                 }
+                told.titles += 1;
+                told.albums = Pages::default();
             }
             let phrase = phrase(name);
             let lucene = format!("artist:{phrase} OR alias:{phrase}");
-            search(net, "/ws/2/artist", &lucene, |hits, all| {
+            let read = &mut told.artists;
+            search(net, "/ws/2/artist", &lucene, read, |hits, all| {
                 choose_artist(name, hits, all)
             })
             .await
@@ -310,6 +346,7 @@ pub async fn resolve(net: &Net, query: &Query) -> Result<Resolution, FetchError>
                 net,
                 "/ws/2/release-group",
                 &record(artist, title),
+                &mut told.albums,
                 |hits, all| choose_album(artist, title, hits, all),
             )
             .await
@@ -329,18 +366,17 @@ pub async fn resolve(net: &Net, query: &Query) -> Result<Resolution, FetchError>
     }
 }
 
-/// Reads results until `choose`, given them and whether they are all there
-/// are, can say who is meant or that there are several.
+/// Reads on from `pages` until `choose`, given the results and whether they are
+/// all there are, can say who is meant or that there are several.
 async fn search<T: DeserializeOwned>(
     net: &Net,
     path: &str,
     lucene: &str,
+    pages: &mut Pages<T>,
     choose: impl Fn(&[T], bool) -> Resolution,
 ) -> Result<Resolution, FetchError> {
-    let mut hits: Vec<T> = Vec::new();
-    let mut pages = 0;
     loop {
-        let offset = hits.len().to_string();
+        let offset = pages.hits.len().to_string();
         let query = [
             ("query", lucene),
             ("limit", SEARCHED),
@@ -351,13 +387,13 @@ async fn search<T: DeserializeOwned>(
         let Some(page) = page else {
             return Ok(Resolution::Missing);
         };
-        pages += 1;
+        pages.read += 1;
         let ended = page.hits.is_empty();
-        hits.extend(page.hits);
-        let all = ended || page.count <= hits.len();
-        let chosen = choose(&hits, all);
+        pages.hits.extend(page.hits);
+        let all = ended || page.count <= pages.hits.len();
+        let chosen = choose(&pages.hits, all);
         let several = matches!(&chosen, Resolution::Ambiguous(found) if found.len() > 1);
-        if all || several || pages == MAX_PAGES {
+        if all || several || pages.read == MAX_PAGES {
             return Ok(chosen);
         }
     }

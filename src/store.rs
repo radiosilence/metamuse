@@ -44,8 +44,9 @@ pub const BACKGROUND: i64 = 1;
 
 const SECOND: i64 = 1000;
 const DAY: i64 = 24 * 60 * 60 * SECOND;
-/// Tries before a source is given up on for a while. MusicBrainz can refuse two
-/// thirds of what it is asked when busy, so ten would lose one job in sixty.
+/// Tries that got no further than the one before, until a source is given up on
+/// for a while. MusicBrainz can refuse two thirds of what it is asked when busy,
+/// so ten would lose one job in sixty.
 const MAX_ATTEMPTS: i64 = 20;
 /// The longest a job is put off between tries. A host that is down is paused by
 /// `net` for every job, so this only lets others go first: a busy host refuses
@@ -950,6 +951,34 @@ pub fn failed(
     Ok(true)
 }
 
+/// Counts the tries at a job from here, since the last of them got further than
+/// those before it.
+pub fn got_further(conn: &Connection, source: &str, target: i64) -> Result<()> {
+    conn.prepare_cached("UPDATE jobs SET attempts = 0 WHERE source = ?1 AND target = ?2")?
+        .execute(params![source, target])?;
+    Ok(())
+}
+
+/// What a job is about, for the log: the words, or the id with any name
+/// MusicBrainz has matched to it.
+pub fn asked_for(conn: &Connection, source: &str, target: i64) -> Result<String> {
+    let words = if source == RESOLVE {
+        conn.prepare_cached("SELECT query FROM refs WHERE id = ?1")?
+            .query_row([target], |r| json::<Query>(r, 0))
+            .optional()?
+            .flatten()
+            .map(|query| query.to_string())
+    } else {
+        conn.prepare_cached("SELECT mbid, name FROM entities WHERE id = ?1")?
+            .query_row([target], |r| {
+                let (mbid, name): (String, Option<String>) = (r.get(0)?, r.get(1)?);
+                Ok(name.map_or(mbid.clone(), |name| format!("{name} ({mbid})")))
+            })
+            .optional()?
+    };
+    Ok(words.unwrap_or_else(|| "dropped meanwhile".into()))
+}
+
 fn give_up(tx: &Transaction<'_>, source: &str, target: i64, now: i64, until: i64) -> Result<()> {
     if source == RESOLVE {
         tx.prepare_cached(GIVE_UP_REF)?
@@ -1272,6 +1301,54 @@ mod tests {
             assert!(due <= MAX_RETRY_PAUSE, "put off for {due} ms");
         }
         assert!(test.fail("musicbrainz", true, 0));
+    }
+
+    #[test]
+    fn a_try_that_got_further_is_not_held_against_a_job() {
+        let mut test = Test::new();
+        test.ask(Kind::Artist, RADIOHEAD, INTERACTIVE, LIMITS, 0);
+        let id = test.radiohead().id;
+        for _ in 0..3 {
+            for _ in 1..MAX_ATTEMPTS {
+                assert!(!test.fail("musicbrainz", true, 0));
+            }
+            got_further(&test.conn, "musicbrainz", id).unwrap();
+        }
+        while !test.fail("musicbrainz", true, 0) {}
+    }
+
+    #[test]
+    fn the_log_says_what_was_asked_for() {
+        let mut test = Test::new();
+        test.ask(Kind::Artist, RADIOHEAD, INTERACTIVE, LIMITS, 0);
+        let id = test.radiohead().id;
+        let asked_for = |test: &Test, source, id| asked_for(&test.conn, source, id).unwrap();
+        assert_eq!(asked_for(&test, "wikipedia", id), RADIOHEAD);
+        let name = "UPDATE entities SET name = 'Radiohead'";
+        test.conn.execute(name, []).unwrap();
+        let named = format!("Radiohead ({RADIOHEAD})");
+        assert_eq!(asked_for(&test, "wikipedia", id), named);
+
+        let queries = [
+            Query::Artist {
+                name: "Low".into(),
+                albums: vec!["Hey What".into()],
+            },
+            Query::Album {
+                artist: "Low".into(),
+                title: "Hey What".into(),
+            },
+        ];
+        let tx = write(&mut test.conn).unwrap();
+        let work = queries.clone().map(Work::NewRef);
+        queue(&tx, &work, &test.sources, INTERACTIVE, LIMITS, 1).unwrap();
+        tx.commit().unwrap();
+        let words = queries.map(|query| {
+            let id = reference(&test.conn, &query.key()).unwrap().unwrap().id;
+            asked_for(&test, RESOLVE, id)
+        });
+        assert_eq!(words, ["Low", "Hey What by Low"]);
+        assert_eq!(asked_for(&test, RESOLVE, 99), "dropped meanwhile");
     }
 
     #[test]

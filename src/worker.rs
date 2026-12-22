@@ -2,6 +2,7 @@
 //! names into ids. A task asks one thing at a time, stores the answer, and with
 //! nothing left to ask turns to [`idle`](crate::idle) work.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,11 +13,16 @@ use crate::idle::Idle;
 use crate::lookup::{Service, now};
 use crate::model::Found;
 use crate::net::{FetchError, Net};
-use crate::sources::{Source, Subject, musicbrainz};
+use crate::sources::musicbrainz::{self, Told};
+use crate::sources::{Source, Subject};
 use crate::store::{self, RESOLVE};
 
 /// Between tries when the database itself fails.
 const DATABASE_PAUSE: Duration = Duration::from_secs(5);
+/// Of the names being looked up, how many keep what they were told between
+/// tries. At a request a second and at most eight seconds between tries, no more
+/// than ten of each priority can be between two; any others were evicted.
+const MAX_UNFINISHED: usize = 32;
 
 /// Starts every worker. They stop when the set is dropped, and lose nothing by
 /// it: a job is on its queue until its answer is stored.
@@ -56,9 +62,10 @@ pub fn start(service: &Arc<Service>, net: Net) -> JoinSet<()> {
     let service = service.clone();
     workers.spawn(async move {
         let mut changes = service.changes.subscribe();
+        let mut unfinished = Unfinished::default();
         loop {
             changes.mark_unchanged();
-            match resolve(&service, &net).await {
+            match resolve(&service, &net, &mut unfinished).await {
                 Ok(true) => service.changed(),
                 Ok(false) => wait(&service, RESOLVE, &mut changes).await,
                 Err(e) => {
@@ -115,7 +122,9 @@ async fn fetch(
     };
     match asked {
         Ok(answers) => store(service, source, targets, answers).await?,
-        Err(e) => failed(service, source.name(), targets, &e).await?,
+        Err(e) => {
+            failed(service, source.name(), targets, &e).await?;
+        }
     }
     Ok(true)
 }
@@ -144,14 +153,45 @@ pub async fn store(
         .await
 }
 
-async fn resolve(service: &Service, net: &Arc<Net>) -> anyhow::Result<bool> {
+/// What names still to be tried again have been told, by their ref's id, which
+/// is never used twice. In memory alone: after a restart they begin again.
+#[derive(Default)]
+struct Unfinished(VecDeque<(i64, Told)>);
+
+impl Unfinished {
+    fn take(&mut self, target: i64) -> Told {
+        let at = self.0.iter().position(|(id, _)| *id == target);
+        let held = at.and_then(|at| self.0.remove(at));
+        held.map(|(_, told)| told).unwrap_or_default()
+    }
+
+    fn keep(&mut self, target: i64, told: Told) {
+        self.0.push_back((target, told));
+        if self.0.len() > MAX_UNFINISHED {
+            self.0.pop_front();
+        }
+    }
+}
+
+async fn resolve(
+    service: &Service,
+    net: &Arc<Net>,
+    unfinished: &mut Unfinished,
+) -> anyhow::Result<bool> {
     let at = now();
     let Some(job) = service.db.run(move |c| store::next_query(c, at)).await? else {
         return Ok(false);
     };
-    let asked = {
+    let mut told = unfinished.take(job.target);
+    let reached = told.reached();
+    let (asked, told) = {
         let (net, query) = (net.clone(), job.subject.clone());
-        guarded(async move { musicbrainz::resolve(&net, &query).await }).await
+        guarded(async move {
+            let asked = musicbrainz::resolve(&net, &query, &mut told).await;
+            Ok((asked, told))
+        })
+        .await
+        .unwrap_or_else(|panicked| (Err(panicked), Told::default()))
     };
     match asked {
         Ok(resolution) => {
@@ -165,38 +205,50 @@ async fn resolve(service: &Service, net: &Arc<Net>) -> anyhow::Result<bool> {
                 })
                 .await?;
         }
-        Err(e) => failed(service, RESOLVE, vec![job.target], &e).await?,
+        Err(e) => {
+            let target = job.target;
+            if told.reached() > reached {
+                let further = move |c: &mut _| store::got_further(c, RESOLVE, target);
+                service.db.run(further).await?;
+            }
+            if !failed(service, RESOLVE, vec![target], &e).await? {
+                unfinished.keep(target, told);
+            }
+        }
     }
     Ok(true)
 }
 
 /// Puts off whatever a source could not answer about, or gives up on it for a
-/// while where asking again is no use.
+/// while where asking again is no use. Says whether it gave up on any.
 pub async fn failed(
     service: &Service,
     source: &'static str,
     targets: Vec<i64>,
     error: &FetchError,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let (transient, at) = (error.is_transient(), now());
     let gave_up = service
         .db
         .run(move |c| {
             let tx = store::write(c)?;
-            let mut gave_up = 0;
+            let mut gave_up = Vec::new();
             for target in targets {
-                gave_up += usize::from(store::failed(&tx, source, target, transient, at)?);
+                if store::failed(&tx, source, target, transient, at)? {
+                    gave_up.push(store::asked_for(&tx, source, target)?);
+                }
             }
             tx.commit()?;
             Ok(gave_up)
         })
         .await?;
-    if gave_up > 0 {
-        tracing::warn!(source, %error, gave_up, "left out for now");
-    } else {
+    if gave_up.is_empty() {
         tracing::debug!(source, %error, "to be retried");
+    } else {
+        let count = gave_up.len();
+        tracing::warn!(source, %error, gave_up = count, asked_for = ?gave_up, "left out for now");
     }
-    Ok(())
+    Ok(!gave_up.is_empty())
 }
 
 /// Runs a request in a task of its own, so that a parser that panics on
@@ -213,5 +265,22 @@ pub async fn guarded<T: Send + 'static>(
             host: "the parser".into(),
             reason: "it panicked".into(),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_so_many_names_keep_what_they_were_told() {
+        let mut unfinished = Unfinished::default();
+        for target in 0..100 {
+            unfinished.keep(target, Told::default());
+        }
+        assert_eq!(unfinished.0.len(), MAX_UNFINISHED);
+        unfinished.take(99);
+        assert_eq!(unfinished.0.len(), MAX_UNFINISHED - 1);
+        assert_eq!(unfinished.0.back().map(|(id, _)| *id), Some(98));
     }
 }
