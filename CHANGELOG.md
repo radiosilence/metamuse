@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.0
+
+### Added
+
+- **What critics said.** The reviews listed in an album's Wikipedia article have an `excerpt` where the article quotes the critic, taken only where the sentence names no other critic or publication and cites the same review as the score.
+- **Discogs.** With a token, an album has the styles Discogs gives it, and an artist or album without a Wikipedia article has its profile or notes there.
+
+### Fixed
+
+- **Excerpts of reviews in plain text.** Those from CritiqueBrainz came with the Markdown of the review: emphasis, links, headings and line breaks. The full text is still as it was written.
+
 ## 0.5.0
 
 ### Fixed
