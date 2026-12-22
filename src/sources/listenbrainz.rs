@@ -16,10 +16,25 @@ const MAX_SIMILAR: usize = 30;
 
 pub struct ListenBrainz;
 
+/// Some are listed with an id and nothing else.
 #[derive(Deserialize)]
 struct Neighbour {
-    artist_mbid: String,
-    name: String,
+    artist_mbid: Option<String>,
+    name: Option<String>,
+}
+
+/// The artists nearest `mbid`, nearest first as they are given.
+fn nearest(mbid: &str, near: Vec<Neighbour>) -> Vec<Similar> {
+    near.into_iter()
+        .filter_map(|n| Some((n.artist_mbid?, n.name?)))
+        .filter(|(near, _)| near != mbid)
+        .take(MAX_SIMILAR)
+        .map(|(mbid, name)| Similar {
+            mbid: Some(mbid),
+            name,
+            source: "ListenBrainz".into(),
+        })
+        .collect()
 }
 
 impl Source for ListenBrainz {
@@ -45,18 +60,7 @@ impl Source for ListenBrainz {
                 ];
                 let near: Option<Vec<Neighbour>> =
                     net.get(HOST, "/similar-artists/json", &query).await?;
-                // Nearest first.
-                let similar: Vec<Similar> = near
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|n| n.artist_mbid != subject.mbid)
-                    .take(MAX_SIMILAR)
-                    .map(|n| Similar {
-                        mbid: Some(n.artist_mbid),
-                        name: n.name,
-                        source: "ListenBrainz".into(),
-                    })
-                    .collect();
+                let similar = nearest(&subject.mbid, near.unwrap_or_default());
                 answers.push((!similar.is_empty()).then(|| Found {
                     similar,
                     ..Found::default()
@@ -64,5 +68,24 @@ impl Source for ListenBrainz {
             }
             Ok(answers)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_neighbour_without_a_name_is_left_out_and_the_rest_are_kept() {
+        let near = serde_json::from_str(
+            r#"[{"artist_mbid":"a","name":"Low","score":9},
+                {"artist_mbid":"b","name":"Hood","score":8},
+                {"artist_mbid":"c","name":null,"score":7},
+                {"artist_mbid":null,"name":"Codeine","score":6},
+                {"artist_mbid":"d","name":"Bedhead","score":5}]"#,
+        )
+        .unwrap();
+        let names: Vec<_> = nearest("a", near).into_iter().map(|n| n.name).collect();
+        assert_eq!(names, ["Hood", "Bedhead"]);
     }
 }
