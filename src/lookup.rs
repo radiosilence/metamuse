@@ -471,7 +471,12 @@ impl Service {
             };
             all.name = all.name.or(found.name);
             all.disambiguation = all.disambiguation.or(found.disambiguation);
-            all.genres.extend(found.genres);
+            for genre in found.genres {
+                // `post-rock` and `Post Rock`.
+                if !all.genres.iter().any(|held| fold(held) == fold(&genre)) {
+                    all.genres.push(genre);
+                }
+            }
             all.texts.extend(found.texts);
             for image in found.images {
                 // Two sources can lead to one file.
@@ -495,8 +500,8 @@ impl Service {
                 }
             }
         }
-        // What names no licence stands in for an article under one.
-        if all.texts.iter().any(|text| text.licence.is_some()) {
+        // What names no licence stands in for an article.
+        if all.texts.iter().any(|text| text.source == "Wikipedia") {
             all.texts.retain(|text| text.licence.is_some());
         }
         let name = all.name.take().or(entity.name)?;

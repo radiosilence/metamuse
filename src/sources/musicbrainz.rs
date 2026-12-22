@@ -63,6 +63,10 @@ impl Source for MusicBrainz {
         "musicbrainz"
     }
 
+    fn revision(&self) -> i64 {
+        2
+    }
+
     fn host(&self) -> &'static str {
         HOST
     }
@@ -110,12 +114,14 @@ fn found(entity: Entity) -> Found {
         .iter()
         .find_map(|link| number(link.url.split_once("deezer.com/artist/")?.1));
     let apple = links.iter().find_map(|link| apple(&link.url));
+    let discogs = links.iter().find_map(|link| discogs(&link.url));
     Found {
         name: Some(entity.name),
         disambiguation: filled(entity.disambiguation),
         ids: Ids {
             deezer,
             apple,
+            discogs,
             ..Ids::default()
         },
         genres: genres
@@ -130,6 +136,16 @@ fn found(entity: Entity) -> Found {
 
 fn number(id: &str) -> Option<String> {
     (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then(|| id.to_string())
+}
+
+/// The number in the address of an artist or a master at Discogs, which may have
+/// a name after it.
+fn discogs(url: &str) -> Option<String> {
+    let path = url.strip_prefix("https://www.discogs.com/")?;
+    let id = path
+        .strip_prefix("artist/")
+        .or_else(|| path.strip_prefix("master/"))?;
+    number(id.split('-').next()?)
 }
 
 /// The artist's id in an address at Apple: `/us/artist/657515`, with a name
@@ -578,5 +594,15 @@ mod tests {
     #[test]
     fn a_name_cannot_leave_its_quotation() {
         assert_eq!(phrase(r#"a" OR b\"#), r#""a\" OR b\\""#);
+    }
+
+    #[test]
+    fn a_discogs_number_is_an_artists_or_a_masters() {
+        let read = |path: &str| discogs(&format!("https://www.discogs.com/{path}"));
+        assert_eq!(read("master/29748").as_deref(), Some("29748"));
+        assert_eq!(read("artist/3840-Radiohead").as_deref(), Some("3840"));
+        assert_eq!(read("release/1"), None);
+        assert_eq!(read("artist/../1"), None);
+        assert_eq!(discogs("https://evil.com/www.discogs.com/artist/1"), None);
     }
 }

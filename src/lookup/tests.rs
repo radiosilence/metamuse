@@ -86,7 +86,7 @@ impl Test {
 
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("test.db")).await.unwrap();
-        let service = Service::new(db, registry(), LIMITS);
+        let service = Service::new(db, registry(None), LIMITS);
         let workers = worker::start(&service, Net::against(base));
         Self {
             service,
