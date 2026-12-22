@@ -128,8 +128,15 @@ fn radiohead() -> Ask {
     }
 }
 
+fn artist(name: &str) -> Query {
+    Query::Artist {
+        name: name.into(),
+        albums: Vec::new(),
+    }
+}
+
 fn named(name: &str) -> Ask {
-    Ask::Words(Query::Artist { name: name.into() })
+    Ask::Words(artist(name))
 }
 
 #[tokio::test]
@@ -241,11 +248,7 @@ async fn answers_come_back_in_the_order_asked() {
 #[tokio::test]
 async fn a_caller_past_its_allowance_is_put_off_and_others_are_not() {
     let test = Test::new().await;
-    let new = |n: usize| {
-        Work::NewRef(Query::Artist {
-            name: n.to_string(),
-        })
-    };
+    let new = |n: usize| Work::NewRef(artist(&n.to_string()));
     let mut work: Vec<Work> = (0..ALLOWANCE as usize + 10).map(new).collect();
     work.push(Work::TouchRef(1));
     let greedy = Caller::new("203.0.113.1".parse().unwrap());
@@ -260,7 +263,7 @@ async fn a_caller_past_its_allowance_is_put_off_and_others_are_not() {
 #[tokio::test]
 async fn a_newcomer_is_served_however_many_callers_there_are() {
     let test = Test::new().await;
-    let new = || vec![Work::NewRef(Query::Artist { name: "Low".into() })];
+    let new = || vec![Work::NewRef(artist("Low"))];
     for n in 0..=MAX_CALLERS as u32 {
         let mut work = new();
         let caller = Caller::new(std::net::Ipv4Addr::from(n).into());

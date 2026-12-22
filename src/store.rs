@@ -982,6 +982,7 @@ mod tests {
         let mut test = Test::new();
         let query = Query::Artist {
             name: "Radiohead".into(),
+            albums: Vec::new(),
         };
         let tx = write(&mut test.conn).unwrap();
         let work = [Work::NewRef(query.clone())];
