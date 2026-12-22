@@ -370,11 +370,7 @@ impl Service {
             Held::Nothing => false,
             Held::Entity(None) | Held::Ref(None, _) => true,
             Held::Ref(Some(r), _) if r.expires_at == SUPERSEDED => true,
-            Held::Entity(Some(mut entity)) | Held::Ref(_, Some(mut entity)) => {
-                // Nobody renews what a source said that is no longer asked.
-                entity
-                    .facts
-                    .retain(|f| self.sources.iter().any(|s| s.name() == f.source));
+            Held::Entity(Some(entity)) | Held::Ref(_, Some(entity)) => {
                 self.outstanding(entity).next().is_some()
             }
             Held::Ref(Some(r), None) => match r.outcome {
@@ -425,7 +421,11 @@ impl Service {
                 }
                 Some(Outcome::Found | Outcome::Failed) | None => resolving(),
             },
-            Held::Entity(Some(entity)) | Held::Ref(_, Some(entity)) => {
+            Held::Entity(Some(mut entity)) | Held::Ref(_, Some(mut entity)) => {
+                // Nobody renews what a source said that is no longer asked.
+                entity
+                    .facts
+                    .retain(|f| self.sources.iter().any(|s| s.name() == f.source));
                 // The soonest any of them could have something to add.
                 let retry_after = self
                     .outstanding(&entity)
