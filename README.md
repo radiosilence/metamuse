@@ -84,6 +84,34 @@ A MusicBrainz id is the surest way to ask. A name must match exactly, apart from
 
 Over GET, a complete answer carries an `ETag` and a `Cache-Control` that runs until the data in it expires, for a day at most. An incomplete one is `no-store`.
 
+## Keeping a copy
+
+A program that keeps its own copy of answers can ask which have changed, in place of asking about everything again:
+
+```graphql
+{
+  changes(after: "9c1f0a7be2d54e66-5120-5120", first: 500) {
+    changed { kind mbid asked { name artist title releaseMbid } finished }
+    position
+    more
+  }
+}
+```
+
+1. Ask for `changes { position }`, without `after`. That lists nothing and gives the position to begin from.
+2. Ask about everything held, as above.
+3. From then on, ask for the changes after the last position, until `more` is false, and ask again about those that are held.
+
+What changes several times is listed once, at its latest. Two things are listed: an answer that now says something else, and one that is now finished where the list or a lookup last said that it was not. `finished: false` means that some source has yet to answer, so a program that wants only whole answers can wait for the next listing. An answer that is renewed and says the same is not listed.
+
+- **A name** is listed by the words it was asked with, once it has been looked up, or when it comes to mean somebody else. Ask with it again even where it is unfinished, since the answer gives the id that later changes are listed under. Compare the words without regard to case or spacing. The album titles sent with an artist's name are not among them, because they show what somebody owns: ask again about each artist held under that name.
+- **An id that MusicBrainz merged into another** is listed whenever the other changes, as is the other.
+- **After an upgrade** nothing is listed at once. An improved source is asked again as things are looked up and while nobody asks, and only what it answers differently is listed. A lookup in the meantime is `PARTIAL`, and is listed when it is finished.
+- **Whatever was dropped** to make room is not listed.
+- **A position** stays good across restarts and upgrades. One that the database does not know, as after it was restored from a backup, is refused with the error code `POSITION_UNKNOWN`: begin again from step 1.
+
+The comparison is of what each source says, so an answer is now and then listed that reads the same: where the text that changed is one that a Wikipedia article stands in front of, or where two sources give the same thing. The reverse happens only with a release that puts answers together differently, or a source that is no longer asked, as when `DISCOGS_TOKEN` is taken away. Neither lists anything.
+
 ## Sources
 
 | Source | Gives |
@@ -130,6 +158,7 @@ src/model.rs     what a source can say, in one shape for all of them
 src/sources/     one file for each source
 src/net.rs       the HTTP client, which paces each host
 src/store.rs     SQLite: entities, facts, and the queue
+src/store/       what has changed since a position
 src/worker.rs    one task for each source, working through its queue
 src/idle.rs      what those tasks do when their queue is empty
 src/lookup.rs    answers from the store and queues what is missing

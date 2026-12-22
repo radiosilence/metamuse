@@ -749,3 +749,41 @@ fn one_household_is_one_caller() {
     assert_ne!(caller("2001:db8:1:200::1"), caller("2001:db8:1:300::1"));
     assert_eq!(caller("::ffff:203.0.113.1"), caller("203.0.113.1"));
 }
+
+/// What has been listed since a position, which is moved past it.
+async fn listed(test: &Test, position: &mut Position) -> Vec<(changes::Changed, bool)> {
+    let page = test.service.changes(Some(position.clone()), 100);
+    let page = page.await.unwrap().expect("a position it gave");
+    *position = page.position;
+    let changes = page.changes.into_iter();
+    changes.map(|c| (c.of, c.finished)).collect()
+}
+
+#[tokio::test]
+async fn a_name_asked_about_before_it_resolved_is_listed_once_it_does() {
+    let test = Test::stocked().await;
+    let start = test.service.changes(None, 100).await.unwrap().unwrap();
+    let mut position = start.position;
+    let first = test.one(named("Radiohead"), Duration::ZERO).await;
+    assert_eq!(first.status, LookupStatus::Pending);
+    assert_eq!(
+        test.one(named("Radiohead"), LONG).await.status,
+        LookupStatus::Ready
+    );
+    let radiohead = |finished| {
+        let (kind, mbid) = (Kind::Artist, RADIOHEAD.into());
+        (changes::Changed::Entity { kind, mbid }, finished)
+    };
+    let words = (changes::Changed::Words(artist("Radiohead")), true);
+    assert_eq!(listed(&test, &mut position).await, [words, radiohead(true)]);
+
+    // Told that it is unfinished again, somebody waits to hear that it is not.
+    a_day_later(&test).await;
+    let asks = [super::tests::radiohead()];
+    test.service.refresh(&asks, Caller::local()).await.unwrap();
+    assert!(listed(&test, &mut position).await.is_empty());
+    let partial = test.one(super::tests::radiohead(), Duration::ZERO).await;
+    assert_eq!(partial.status, LookupStatus::Partial);
+    test.one(super::tests::radiohead(), LONG).await;
+    assert_eq!(listed(&test, &mut position).await, [radiohead(true)]);
+}

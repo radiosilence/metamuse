@@ -16,6 +16,7 @@ use tokio::time::Instant;
 use crate::model::{Candidate, Found, Kind, Query, Similar, fold};
 use crate::net;
 use crate::sources::{Source, musicbrainz};
+use crate::store::changes::{self, Page, Position};
 use crate::store::{
     self, BACKGROUND, Db, Entity, INTERACTIVE, Limits, Outcome, RESOLVE, SUPERSEDED, Work,
 };
@@ -239,6 +240,18 @@ impl Service {
         }
     }
 
+    /// What has changed since a position. `None` where that is not one of this
+    /// database's.
+    pub async fn changes(
+        &self,
+        after: Option<Position>,
+        limit: usize,
+    ) -> anyhow::Result<Option<Page>> {
+        self.db
+            .run(move |c| changes::since(&*c.transaction()?, after.as_ref(), limit))
+            .await
+    }
+
     fn applicable(&self, kind: Kind) -> impl Iterator<Item = &Arc<dyn Source>> {
         self.sources
             .iter()
@@ -273,6 +286,9 @@ impl Service {
                 if r.asked_at + TOUCH_EVERY < at {
                     work.push(Work::TouchRef(r.id));
                 }
+                if r.outcome.is_some() && r.expires_at == SUPERSEDED && !r.awaited {
+                    work.push(Work::AwaitRef(r.id));
+                }
                 (query.kind(), entity.as_ref())
             }
             _ => return work,
@@ -282,6 +298,9 @@ impl Service {
         };
         if entity.asked_at + TOUCH_EVERY < at {
             work.push(Work::TouchEntity(entity.id));
+        }
+        if !entity.awaited && self.outstanding(entity, at).next().is_some() {
+            work.push(Work::AwaitEntity(entity.id));
         }
         for source in self.applicable(kind) {
             let fact = entity.facts.iter().find(|f| f.source == source.name());
@@ -361,13 +380,9 @@ impl Service {
         entity: &'a Entity,
         at: i64,
     ) -> impl Iterator<Item = &'a Arc<dyn Source>> {
-        let counts = move |fact: &store::Fact| match fact.outcome {
-            Outcome::Failed => fact.expires_at > at,
-            _ => fact.expires_at != SUPERSEDED,
-        };
         self.applicable(entity.kind).filter(move |source| {
             let mut facts = entity.facts.iter();
-            !facts.any(|f| f.source == source.name() && counts(f))
+            !facts.any(|f| f.source == source.name() && store::counts(f.outcome, f.expires_at, at))
         })
     }
 

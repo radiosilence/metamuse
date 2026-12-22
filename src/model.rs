@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Enum)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Artist,
@@ -60,6 +60,17 @@ pub struct Found {
     pub controversies: Vec<Controversy>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<Link>,
+}
+
+impl Found {
+    /// The part of this that a caller is given.
+    pub fn shown(self) -> Self {
+        Self {
+            ids: Ids::default(),
+            merged_into: None,
+            ..self
+        }
+    }
 }
 
 /// Where other sources keep the same artist or album.

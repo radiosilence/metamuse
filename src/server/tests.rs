@@ -156,3 +156,59 @@ fn only_the_address_the_proxy_wrote_is_believed() {
     );
     assert_eq!(forwarded_for(&headers), "203.0.113.9".parse().ok());
 }
+
+#[tokio::test]
+async fn changes_are_followed_from_a_position_and_a_strange_one_is_refused() {
+    let test = Test::stocked().await;
+    let ask = |query: String| {
+        let app = app(&test);
+        async move {
+            let request = posted("/graphql", &json!({ "query": query }));
+            body(app.oneshot(request).await.unwrap()).await
+        }
+    };
+    let changes = |after: &str| {
+        let fields = "position more changed { kind mbid asked { name } finished }";
+        ask(format!("{{ changes{after} {{ {fields} }} }}"))
+    };
+    let start = changes("").await["data"]["changes"].clone();
+    assert_eq!(start["changed"], json!([]));
+    ask(
+        "{ artists(refs: [{name: \"Radiohead\", albums: [\"X\"]}], waitMs: 9000) { status } }"
+            .into(),
+    )
+    .await;
+    let after = format!("(after: {}, first: 1)", start["position"]);
+    let page = changes(&after).await["data"]["changes"].clone();
+    assert_eq!(page["more"], true);
+    let named =
+        json!({"kind": "ARTIST", "mbid": null, "asked": {"name": "Radiohead"}, "finished": true});
+    assert_eq!(page["changed"], json!([named]));
+    let page = changes(&format!("(after: {})", page["position"])).await["data"]["changes"].clone();
+    let radiohead = json!({"kind": "ARTIST", "mbid": RADIOHEAD, "asked": null, "finished": true});
+    assert_eq!(page["changed"], json!([radiohead]));
+    assert_eq!(page["more"], false);
+
+    for strange in ["", "f00-1-1"] {
+        let refused = changes(&format!("(after: \"{strange}\")")).await;
+        assert_eq!(
+            refused["errors"][0]["extensions"]["code"],
+            "POSITION_UNKNOWN"
+        );
+    }
+    let many: String = (0..11)
+        .map(|i| format!("a{i}: changes(first: 1000) {{ position }}"))
+        .collect();
+    assert!(ask(format!("{{ {many} }}")).await["errors"].is_array());
+}
+
+#[tokio::test]
+async fn changes_are_never_cached_even_beside_an_answer_that_may_be() {
+    let test = Test::stocked().await;
+    let uri = format!(
+        "/graphql?query=%7Bartists(refs:%5B%7Bmbid:%22{RADIOHEAD}%22%7D%5D,waitMs:10000)%7Bstatus%7Dchanges%7Bposition%7D%7D"
+    );
+    let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+    let response = app(&test).oneshot(request).await.unwrap();
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+}
