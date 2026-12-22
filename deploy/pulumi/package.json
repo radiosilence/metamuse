@@ -1,6 +1,6 @@
 {
   "name": "@radiosilence/metamuse-pulumi",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "Pulumi component that deploys metamuse, a music metadata service, into Kubernetes",
   "license": "MIT",
   "author": "James Cleveland <jc@blit.cc>",
