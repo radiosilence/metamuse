@@ -1,0 +1,1 @@
+- **Excerpts of reviews in plain text.** Those from CritiqueBrainz came with the Markdown of the review: emphasis, links, headings and line breaks. The full text is still as it was written.

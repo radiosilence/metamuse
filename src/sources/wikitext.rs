@@ -11,22 +11,36 @@
 //!
 //! The citation, there or wherever in the article it is defined, holds the
 //! review's address, critic and date. People write these by hand, so a row
-//! that cannot be read is left out and the rest are kept.
+//! that cannot be read is left out and the rest are kept. The critic's words, if
+//! the article quotes any, are found by [`quotations`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::panic::{self, AssertUnwindSafe};
 
 use jiff::fmt::strtime;
 
+use super::quotations::{self, Keys};
 use crate::model::Review;
 
 const TABLES: &[&str] = &["music ratings", "album ratings", "album reviews"];
 /// Rows a table may have; the template itself stops at 15.
 const MAX_ROWS: usize = 30;
+/// Where a citation says what publication it is of.
+const WORKS: [&str; 8] = [
+    "encyclopedia",
+    "journal",
+    "magazine",
+    "newspaper",
+    "periodical",
+    "publisher",
+    "website",
+    "work",
+];
 
 pub fn reviews(source: &str, article: &str) -> Vec<Review> {
     let source = without(source, "<!--", "-->");
     let citations = citations(&source);
-    let mut reviews: Vec<Review> = Vec::new();
+    let mut reviews: Vec<(Review, Keys)> = Vec::new();
     for table in templates(&source).filter(|t| TABLES.contains(&t.name.as_str())) {
         // Aggregators have parameters of their own.
         for (key, publication, best) in [
@@ -34,10 +48,11 @@ pub fn reviews(source: &str, article: &str) -> Vec<Review> {
             ("adm", "AnyDecentMusic?", 10.0),
         ] {
             if let Some(cell) = table.get(key)
-                && let Some(mut review) = review(publication.into(), cell, &citations, article)
+                && let Some((mut review, _)) = review(publication.into(), cell, &citations, article)
             {
                 review.best = review.score.and(review.best.or(Some(best)));
-                reviews.push(review);
+                // An average has nobody's words.
+                reviews.push((review, Keys::new()));
             }
         }
         for row in 1..=MAX_ROWS {
@@ -50,7 +65,50 @@ pub fn reviews(source: &str, article: &str) -> Vec<Review> {
             }
         }
     }
-    reviews
+    // The scores are worth having whatever becomes of this.
+    if !survived(|| quotations::give(&mut reviews, &source, &citations, &works(&source))) {
+        tracing::error!(
+            article,
+            "could not look for what critics are quoted as saying"
+        );
+    }
+    reviews.into_iter().map(|(review, _)| review).collect()
+}
+
+/// Whether some work was finished, and did not panic. What it had changed by
+/// then stays so.
+fn survived(work: impl FnOnce()) -> bool {
+    panic::catch_unwind(AssertUnwindSafe(work)).is_ok()
+}
+
+/// The publications an article on an album cites, books among them, less the
+/// artist and the album, whose own site and sleeve notes can be cited as such.
+fn works(source: &str) -> HashSet<String> {
+    let about = templates(source).find(|t| t.name == "infobox album");
+    let own: Vec<String> = about
+        .iter()
+        .flat_map(|t| [t.get("artist"), t.get("name")])
+        .flatten()
+        .map(text)
+        .collect();
+    // Short citations have the full ones in a list, outside any reference.
+    templates(source)
+        .filter(|t| t.name.starts_with("cit"))
+        .flat_map(|t| {
+            let is_book = t.name == "cite book" || t.get("isbn").is_some();
+            let title = is_book.then_some("title");
+            let named: Vec<String> = WORKS
+                .into_iter()
+                .chain(title)
+                .filter_map(|key| t.get(key).map(text))
+                .collect();
+            named
+        })
+        .map(|name| quotations::loosely(&name).to_string())
+        // `work=music` is no name.
+        .filter(|name| name.contains(|c: char| c.is_uppercase() || c.is_ascii_digit()))
+        .filter(|name| !own.iter().any(|own| quotations::loosely(own) == name))
+        .collect()
 }
 
 /// A publication that reviewed the album twice has both scores in one cell, a
@@ -60,11 +118,11 @@ fn verdicts(
     cell: &str,
     citations: &HashMap<String, String>,
     article: &str,
-) -> Vec<Review> {
+) -> Vec<(Review, Keys)> {
     let read = |cell: &str| review(publication.to_string(), cell, citations, article);
-    let each: Option<Vec<Review>> = lines(cell)
+    let each: Option<Vec<_>> = lines(cell)
         .into_iter()
-        .map(|line| read(line).filter(|r| r.score.is_some()))
+        .map(|line| read(line).filter(|(r, _)| r.score.is_some()))
         .collect();
     each.unwrap_or_else(|| read(cell).into_iter().collect())
 }
@@ -89,7 +147,7 @@ fn review(
     cell: &str,
     citations: &HashMap<String, String>,
     article: &str,
-) -> Option<Review> {
+) -> Option<(Review, Keys)> {
     let refs = refs(cell);
     let mut verdict = cell.to_string();
     for r in &refs {
@@ -107,7 +165,17 @@ fn review(
     if rating.is_none() && citation.url.is_none() {
         return None;
     }
-    Some(Review {
+    let cited = refs
+        .iter()
+        .flat_map(|r| keys(r, citations))
+        .flatten()
+        .chain(
+            templates(cell)
+                .filter(|t| quotations::SHORT.contains(&t.name.as_str()))
+                .map(|t| short(&t)),
+        )
+        .collect();
+    let review = Review {
         publication,
         // A review cited from a printed magazine has no address of its own.
         url: citation.url.unwrap_or_else(|| article.to_string()),
@@ -117,7 +185,65 @@ fn review(
         author: citation.author,
         published_at: citation.date,
         ..Review::default()
-    })
+    };
+    Some((review, cited))
+}
+
+/// What each of the things in a citation has in common with another citation of
+/// the same: the name both go by, the address, or for something printed all that
+/// is said of it.
+pub fn keys(cited: &Ref<'_>, citations: &HashMap<String, String>) -> Vec<Keys> {
+    let name: Keys = cited
+        .name
+        .filter(|name| !name.is_empty())
+        .map(|name| format!("name:{name}"))
+        .into_iter()
+        .collect();
+    let content = cited
+        .content
+        .or_else(|| citations.get(cited.name?).map(String::as_str));
+    let mut each = Vec::new();
+    for t in content.into_iter().flat_map(templates) {
+        let key = if quotations::SHORT.contains(&t.name.as_str()) {
+            Some(short(&t))
+        } else if !t.name.starts_with("cit") {
+            continue;
+        } else if let Some(url) = t.get("url").filter(|url| !url.is_empty()) {
+            let url = url.split_once("://").map_or(url, |(_, rest)| rest);
+            let url = url.trim_start_matches("www.").trim_end_matches('/');
+            Some(format!("url:{url}"))
+        } else {
+            printed(&t)
+        };
+        each.push(name.iter().cloned().chain(key).collect());
+    }
+    if each.is_empty() {
+        each.push(name);
+    }
+    each
+}
+
+/// All that a citation says of something with no address, or nothing where
+/// that is as true of another article in the same issue.
+fn printed(citation: &Template) -> Option<String> {
+    let said = |keys: &[&str]| -> Vec<String> {
+        keys.iter()
+            .map(|key| citation.get(key).map(text).unwrap_or_default())
+            .collect()
+    };
+    let any = |keys: &[&str]| said(keys).iter().any(|value| !value.is_empty());
+    let authors = ["author", "author1", "first", "first1", "last", "last1"];
+    let issue = ["date", "issue", "number", "volume", "year"];
+    let place = ["chapter", "page", "pages", "title"];
+    let told = any(&place) || (any(&authors) && any(&issue));
+    let all = [&authors[..], &issue, &place, &WORKS].concat();
+    told.then(|| format!("print:{}|{}", citation.name, said(&all).join("|")).to_lowercase())
+}
+
+/// A citation by author and year, whatever the page.
+pub fn short(template: &Template) -> String {
+    let said: Vec<&str> = template.unnamed().collect();
+    format!("short:{}", said.join("|")).to_lowercase()
 }
 
 /// A verdict as printed, and as a number out of another where it is one.
@@ -278,29 +404,37 @@ pub fn heading(line: &str) -> Option<(usize, &str)> {
         .then(|| (level, line[level..line.len() - level].trim()))
 }
 
-struct Template {
+pub struct Template {
     /// In lower case.
-    name: String,
+    pub name: String,
     /// In lower case, or a position from 1 where unnamed.
     fields: Vec<(String, String)>,
 }
 
 impl Template {
-    fn get(&self, key: &str) -> Option<&str> {
+    pub fn get(&self, key: &str) -> Option<&str> {
         self.fields
             .iter()
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.as_str())
     }
+
+    /// The values that have a position and no name.
+    pub fn unnamed(&self) -> impl Iterator<Item = &str> {
+        self.fields
+            .iter()
+            .filter(|(key, _)| key.bytes().all(|b| b.is_ascii_digit()))
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 /// Every template in `source`, those inside others included.
-fn templates(source: &str) -> impl Iterator<Item = Template> {
+pub fn templates(source: &str) -> impl Iterator<Item = Template> {
     source.match_indices("{{").filter_map(|(at, _)| {
         let inner = &source[at + 2..];
         // A name is short; most templates are passed over without being read.
         let name = inner.split(['|', '}', '\n', '{']).next()?.trim();
-        let body = &inner[..closing(inner)?];
+        let body = &inner[..closing(inner, BRACES)?];
         let mut fields = Vec::new();
         let mut position = 0;
         for part in split(body).into_iter().skip(1) {
@@ -321,24 +455,27 @@ fn templates(source: &str) -> impl Iterator<Item = Template> {
     })
 }
 
-/// Where the braces opened just before `inner` close.
-fn closing(inner: &str) -> Option<usize> {
+/// The marks around a template, and those around a link.
+pub const BRACES: [&str; 2] = ["{{", "}}"];
+pub const BRACKETS: [&str; 2] = ["[[", "]]"];
+
+/// Where the marks opened just before `inner` close.
+pub fn closing(inner: &str, [open, close]: [&str; 2]) -> Option<usize> {
     let bytes = inner.as_bytes();
     let (mut depth, mut i) = (1, 0);
     while i + 1 < bytes.len() {
-        match &bytes[i..i + 2] {
-            b"{{" => {
-                depth += 1;
-                i += 2;
+        let mark = &bytes[i..i + 2];
+        if mark == open.as_bytes() {
+            depth += 1;
+            i += 2;
+        } else if mark == close.as_bytes() {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
             }
-            b"}}" => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-                i += 2;
-            }
-            _ => i += 1,
+            i += 2;
+        } else {
+            i += 1;
         }
     }
     None
@@ -372,14 +509,14 @@ fn split(body: &str) -> Vec<&str> {
     parts
 }
 
-struct Ref<'a> {
-    whole: &'a str,
-    name: Option<&'a str>,
+pub struct Ref<'a> {
+    pub whole: &'a str,
+    pub name: Option<&'a str>,
     /// `None` for `<ref name="x"/>`, which points at a definition elsewhere.
-    content: Option<&'a str>,
+    pub content: Option<&'a str>,
 }
 
-fn refs(source: &str) -> Vec<Ref<'_>> {
+pub fn refs(source: &str) -> Vec<Ref<'_>> {
     let mut refs = Vec::new();
     let mut from = 0;
     while let Some(at) = source[from..].find("<ref").map(|i| from + i) {
@@ -432,7 +569,7 @@ fn text(markup: &str) -> String {
     while let Some(at) = rest.find("{{") {
         out.push_str(&rest[..at]);
         let inner = &rest[at + 2..];
-        rest = closing(inner).map_or("", |end| &inner[end + 2..]);
+        rest = closing(inner, BRACES).map_or("", |end| &inner[end + 2..]);
     }
     out.push_str(rest);
 
@@ -579,6 +716,55 @@ mod tests {
     }
 
     #[test]
+    fn printed_articles_are_told_apart_by_all_that_is_said_of_them() {
+        let keys = |said: &str| {
+            let source = format!("<ref>{{{{cite magazine|magazine=Q|{said}}}}}</ref>");
+            keys(&refs(&source)[0], &HashMap::new()).remove(0)
+        };
+        let kent = "author=Nick Kent|date=July 1997";
+        assert_eq!(keys(kent), keys("date=July 1997 | author = Nick Kent"));
+        for (one, other) in [
+            (kent, "author=Danny Eccleston|date=July 1997"),
+            ("title=Albums|issue=1", "title=Albums|issue=2"),
+            ("title=Albums|volume=1", "title=Albums|volume=2"),
+            ("title=Albums|page=1", "title=Albums|page=2"),
+            ("title=Albums|newspaper=A", "title=Albums|newspaper=B"),
+            ("title=Albums|journal=A", "title=Albums|journal=B"),
+        ] {
+            assert!(!keys(one).is_empty());
+            assert!(keys(one).is_disjoint(&keys(other)), "{one}");
+        }
+        // As true of any other article in the issue, or by the critic.
+        assert_eq!(keys("date=July 1997"), Keys::new());
+        assert_eq!(keys("author=Nick Kent"), Keys::new());
+    }
+
+    #[test]
+    fn the_artist_and_the_album_are_not_publications_the_article_cites() {
+        let source = "{{Infobox album|name=Load|artist=[[Metallica]]}}\
+            <ref>{{cite AV media notes|title=Notes|work=''Load'' (booklet)}}</ref>\
+            <ref>{{cite web|url=http://m.example|publisher=[[Metallica]]}}</ref>\
+            <ref>{{cite book|title=Load: The Making|work=music}}</ref>\
+            <ref>{{cite web|url=http://n.example|work=''[[NME]]''}}</ref>\
+            <ref>{{cite magazine|periodical=The Wire}}</ref>\
+            <ref>{{cite encyclopedia|encyclopedia=Grove Online}}</ref>\
+            <ref>{{cite book|title=The Rough Guide: Rock|publisher=Penguin}}</ref>{{sfn|Cavanagh|1997}}\
+            * {{cite magazine|last=Cavanagh|date=1997|magazine=Select}}";
+        let mut works: Vec<String> = works(source).into_iter().collect();
+        works.sort();
+        assert_eq!(
+            works,
+            ["Grove", "NME", "Penguin", "Rough Guide", "Select", "Wire"]
+        );
+    }
+
+    #[test]
+    fn a_panic_ends_only_the_work_that_panicked() {
+        assert!(survived(|| ()));
+        assert!(!survived(|| panic!("as a slip in reading markup would")));
+    }
+
+    #[test]
     fn unfinished_markup_is_survived() {
         for source in [
             "{{Album ratings",
@@ -588,6 +774,8 @@ mod tests {
             "{",
             "<ref",
             "é{{é|é}}é",
+            "== Reception ==\n{{Album ratings|rev1=Q|rev1score=5/5<ref name=a/>}}\nQ [[é]é \"é\" é]].",
+            "== Reception ==\n\"é{{'}}\"{{sfn|é}}{{é\"",
         ] {
             reviews(source, ARTICLE);
             noted(source);

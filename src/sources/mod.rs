@@ -10,6 +10,7 @@ mod discogs;
 mod itunes;
 mod listenbrainz;
 pub mod musicbrainz;
+mod quotations;
 mod theaudiodb;
 mod wikidata;
 mod wikimedia;

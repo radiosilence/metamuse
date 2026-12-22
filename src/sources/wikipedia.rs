@@ -1,5 +1,6 @@
 //! English Wikipedia: an article's opening as a biography or description, its
-//! sections on controversies, and the scores in its table of reviews.
+//! sections on controversies, and the scores in its table of reviews, with what
+//! it quotes the critics as saying.
 //!
 //! A controversy may have an article of its own, which the artist's names in a
 //! note at the top of a section. The opening of that article is given too,
@@ -73,7 +74,7 @@ impl Source for Wikipedia {
     }
 
     fn revision(&self) -> i64 {
-        2
+        3
     }
 
     fn host(&self) -> &'static str {

@@ -1,0 +1,1 @@
+- **What critics said.** The reviews listed in an album's Wikipedia article have an `excerpt` where the article quotes the critic, taken only where the sentence names no other critic or publication and cites the same review as the score.

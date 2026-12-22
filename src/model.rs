@@ -171,6 +171,8 @@ pub struct Review {
     pub author: Option<String>,
     /// ISO 8601, as precisely as it is known: `1997-06-14`, `1997-06`, `1997`.
     pub published_at: Option<String>,
+    /// A few words of the review's own, as plain text: a quotation from it, or
+    /// how it begins.
     pub excerpt: Option<String>,
     /// The whole review, only where its licence allows it.
     pub text: Option<String>,
