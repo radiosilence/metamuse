@@ -54,7 +54,7 @@ Only the pods named in `callers` can connect. `published: { hostname, key }` pub
       title
       descriptions { text source url licence }
       images { url thumbnailUrl kind source }
-      reviews { publication rating score best author url }
+      reviews { publication rating score best excerpt author url }
     }
   }
 }
@@ -88,7 +88,7 @@ Over GET, a complete answer carries an `ETag` and a `Cache-Control` that runs un
 |---|---|
 | MusicBrainz | Names, genres, links, and the search that turns a name into an id |
 | Wikidata | Which article, pictures, Deezer page and Apple artist belong to an id |
-| Wikipedia | Biographies and descriptions, controversies, and the scores in an album's table of reviews |
+| Wikipedia | Biographies and descriptions, controversies, and the scores in an album's table of reviews, with what critics are quoted as saying |
 | Wikimedia Commons | Photographs said to depict the artist, with author and licence |
 | Cover Art Archive | Front covers |
 | Bandcamp | The start of the notes on an album's page, where it has no Wikipedia article |
@@ -99,6 +99,8 @@ Over GET, a complete answer carries an `ETag` and a `Cache-Control` that runs un
 | CritiqueBrainz | Reviews under Creative Commons licences, in full |
 
 A controversy is a section of the artist's Wikipedia article, or the opening of an article of its own, under Wikipedia's heading. It is included only where that heading says what it is: a chapter of a career that mentions one among other things is left out, so an artist without any here may still have had some.
+
+A review's `excerpt` is a few of its own words, for or against. Those of the reviews that Wikipedia lists are quotations from its account of a record's reception. One is included only where its sentence names that publication and no other, names the critic if they are known, and cites the same review as the score, so most reviews have none.
 
 Every text and picture names its source, and its licence where it has one. Pictures and video are linked to where they are kept. Apple offers its previews for streaming beside a link to the video, so show each `motion` item with its `link`.
 

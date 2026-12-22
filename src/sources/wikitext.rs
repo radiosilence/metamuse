@@ -11,7 +11,8 @@
 //!
 //! The citation, there or wherever in the article it is defined, holds the
 //! review's address, critic and date. People write these by hand, so a row
-//! that cannot be read is left out and the rest are kept.
+//! that cannot be read is left out and the rest are kept. The critic's words, if
+//! the article quotes any, are found by [`quotations`].
 
 use std::collections::HashMap;
 
@@ -650,6 +651,8 @@ mod tests {
             "{",
             "<ref",
             "é{{é|é}}é",
+            "== Reception ==\n{{Album ratings|rev1=Q|rev1score=5/5<ref name=a/>}}\nQ [[é]é \"é\" é]].",
+            "== Reception ==\n\"é{{'}}\"{{sfn|é}}{{é\"",
         ] {
             reviews(source, ARTICLE);
             noted(source);

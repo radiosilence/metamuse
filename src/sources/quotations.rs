@@ -24,11 +24,14 @@ const MIN_WORDS: usize = 5;
 const EXCERPT: usize = 280;
 /// How the words begin that name a section in which critics give their opinion
 /// of a record.
-const RECEPTION: [&str; 8] = [
+const RECEPTION: [&str; 11] = [
     "apprais",
-    "assessment",
+    "assess",
     "critic",
     "legacy",
+    "reapprais",
+    "reassess",
+    "reevaluat",
     "recept",
     "response",
     "retrospect",
@@ -39,21 +42,9 @@ const ASIDES: [&str; 4] = ["clear", "efn", "refn", "rp"];
 /// Citations by author and year.
 pub const SHORT: [&str; 4] = ["harv", "harvnb", "sfn", "sfnp"];
 
-/// Words that turn a quotation after them into what the critic did not find:
-/// "instead of", "without", "in its eschewing of".
-const DENIALS: [&str; 12] = [
-    "absence",
-    "eschewing",
-    "hardly",
-    "instead",
-    "mistake",
-    "neither",
-    "never",
-    "no",
-    "nor",
-    "not",
-    "unlike",
-    "without",
+/// Words that turn a quotation after them into what the critic did not find.
+const DENIALS: [&str; 8] = [
+    "hardly", "instead", "neither", "never", "no", "not", "unlike", "without",
 ];
 
 /// What identifies the thing cited. Two citations with one of these in common
@@ -119,7 +110,7 @@ fn paragraph(reviews: &mut [(Review, Keys)], text: &str, cited: &[Keys]) {
             review.excerpt = within
                 .iter()
                 .filter(|q| cites(&text[q.end..], keys, cited))
-                .filter(|q| opinion(&text[sentence.start..q.start], &text[(*q).clone()]))
+                .filter(|q| opinion(&text[sentence.start..q.start - 1], &text[(*q).clone()]))
                 .map(|q| text[q.clone()].trim_end_matches([' ', ',', ';', ':']))
                 .max_by_key(|quotation| quotation.len())
                 .map(|quotation| excerpt(quotation, EXCERPT));
@@ -143,25 +134,32 @@ fn cites(after: &str, keys: &Keys, cited: &[Keys]) -> bool {
 }
 
 /// Whether a quotation is what the critic thinks of the record, given what is
-/// `before` it in the sentence.
+/// `before` its marks in the sentence.
 fn opinion(before: &str, quotation: &str) -> bool {
     let counted = quotation
         .split_whitespace()
         .filter(|word| word.contains(char::is_alphanumeric));
-    let clause = before
-        .trim_end_matches(['"', ' '])
-        .rsplit([',', ';', ':', '—', '–', '"'])
+    // The parts of a text between marks are by turns outside and inside them.
+    let unquoted: String = before.split('"').step_by(2).collect();
+    let clause = unquoted
+        .rsplit([',', ';', ':', '—', '–'])
         .next()
+        .and_then(|clause| clause.rsplit(" but ").next())
         .unwrap_or_default();
-    let denied = words(&clause.to_lowercase()).any(|word| {
-        DENIALS.contains(&word) || word.starts_with("lack") || word.starts_with("avoid")
-    }) || clause.contains("n't")
-        || clause.contains("n’t");
-    // After the title of a song, it may be of that and not of the record.
+    // "Its list of", "in its flouting of", "the same mistake of": a part of
+    // something else that the sentence says.
+    let part = clause.trim_end().ends_with(" of");
+    let denied = clause.contains("n't")
+        || clause.contains("n’t")
+        || words(clause).any(|word| {
+            DENIALS.contains(&word) || word.starts_with("lack") || word.starts_with("avoid")
+        });
+    // After the title of a song it may be of that, and not of the record.
     let of_song = before.split('"').skip(1).step_by(2).any(title);
     counted.count() >= MIN_WORDS
         && !quotation.contains(UNREADABLE)
         && !title(quotation)
+        && !part
         && !denied
         && !of_song
 }
@@ -378,22 +376,239 @@ fn linked(markup: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    const REVIEWS: &str = r#"{{Album ratings
+| rev1 = ''[[Mojo (magazine)|Mojo]]''
+| rev1score = 5/5<ref name="Kent">{{cite magazine|last=Kent|first=Nick|title=Future|date=July 1997}}</ref>
+| rev2 = ''[[Rolling Stone]]''
+| rev2score = 4/5<ref>{{cite web|url=https://www.stone.example/r/|last=Kemp|first=Mark}}</ref>
+| rev3 = ''[[Q (magazine)|Q]]''
+| rev3score = 5/5{{sfn|Cavanagh|1997|p=1}}
+| rev4 = ''[[Pitchfork (website)|Pitchfork]]''
+| rev4score = 8/10<ref name="p1">{{cite web|url=https://p.example/1}}</ref><br>10/10<ref name="p2">{{cite web|url=https://p.example/2}}</ref>
+}}
+"#;
+
+    /// What each publication is quoted as saying in a section of an article.
+    fn quoted_under(heading: &str, prose: &str) -> Vec<(String, String)> {
+        let source = format!("{REVIEWS}\n== {heading} ==\n{prose}\n");
+        let reviews = wikitext::reviews(&source, "https://en.wikipedia.org/wiki/X");
+        let said = |r: Review| Some((r.publication, r.excerpt?));
+        reviews.into_iter().filter_map(said).collect()
+    }
+
+    fn quoted(prose: &str) -> Vec<(String, String)> {
+        quoted_under("Critical reception", prose)
+    }
+
+    fn one(publication: &str, quotation: &str) -> Vec<(String, String)> {
+        vec![(publication.into(), quotation.into())]
+    }
+
     #[test]
-    fn dump() {
-        for f in ["markup.json", "markup2.json"] {
-            let path = format!("{}/{f}", std::env::var("ALBUMS").expect("ALBUMS"));
-            let all: std::collections::BTreeMap<String, String> =
-                serde_json::from_str(&std::fs::read_to_string(path).expect("file")).expect("json");
-            for (title, source) in all {
-                let reviews = super::wikitext::reviews(&source, "https://en.wikipedia.org/wiki/X");
-                let with = reviews.iter().filter(|r| r.excerpt.is_some()).count();
-                println!("===== {title} {with}/{}", reviews.len());
-                for r in reviews {
-                    if let Some(e) = r.excerpt {
-                        println!("{} | {:?} | {e}", r.publication, r.author);
-                    }
-                }
-            }
+    fn a_critic_is_quoted_whether_for_or_against() {
+        assert_eq!(
+            quoted(
+                r#"[[Nick Kent]] wrote in ''[[Mojo (magazine)|Mojo]]'' that "others may end up selling more".<ref name="Kent"/>"#
+            ),
+            one("Mojo", "others may end up selling more")
+        );
+        assert_eq!(
+            quoted(
+                r#"''Mojo''{{'}}s Nick Kent called it "a dreary, bloodless waste of an hour," and left.<ref name=Kent />"#
+            ),
+            one("Mojo", "a dreary, bloodless waste of an hour")
+        );
+    }
+
+    #[test]
+    fn a_sentence_that_names_two_publications_is_left_out() {
+        let prose = r#"Nick Kent of ''Mojo'' found it "as good as it is long",<ref name="Kent"/> and ''Q'' did too."#;
+        assert_eq!(quoted(prose), []);
+    }
+
+    #[test]
+    fn another_critic_of_the_same_publication_is_somebody_else() {
+        let prose = r#"In 2012 Danny Eccleston of ''Mojo'' wrote that "there will never be another like it".<ref name="Kent"/>"#;
+        assert_eq!(quoted(prose), []);
+        // Nobody is known to have written this one.
+        let prose =
+            r#"''Q'' wrote that "there will never be another like it".{{sfn|Cavanagh|1997|p=2}}"#;
+        assert_eq!(
+            quoted(prose),
+            one("Q", "there will never be another like it")
+        );
+    }
+
+    #[test]
+    fn what_is_cited_is_the_review_itself() {
+        let said = |citation: &str| {
+            quoted(&format!(
+                r#"Mark Kemp of ''Rolling Stone'' said it was "a stunning piece of art rock".{citation}"#
+            ))
+        };
+        let found = one("Rolling Stone", "a stunning piece of art rock");
+        // The same address, cited again.
+        assert_eq!(
+            said("<ref>{{cite web|url=http://stone.example/r}}</ref>"),
+            found
+        );
+        // One citation can serve several sentences.
+        let later = " He liked it.<ref>{{cite web|url=http://stone.example/r}}</ref>";
+        assert_eq!(said(later), found);
+        for other in [
+            "",
+            "<ref>{{cite web|url=http://stone.example/list}}</ref>",
+            r#"<ref name="Kent"/><!-- --> It sold.<ref>{{cite web|url=http://stone.example/r}}</ref>"#,
+            "<ref>{{cite web|url=http://stone.example/r}}</ref>{{failed verification}}",
+            "{{citation needed}} It sold.<ref>{{cite web|url=http://stone.example/r}}</ref>",
+        ] {
+            assert_eq!(said(other), [], "{other}");
         }
+    }
+
+    #[test]
+    fn two_reviews_by_one_publication_are_told_apart_by_what_is_cited() {
+        let source = format!(
+            "{REVIEWS}\n== Legacy ==\n''Pitchfork'' called it \"a perfect record, and a sad one\".<ref name=\"p2\"/>"
+        );
+        let reviews = wikitext::reviews(&source, "https://en.wikipedia.org/wiki/X");
+        let given: Vec<_> = reviews
+            .iter()
+            .filter(|r| r.excerpt.is_some())
+            .map(|r| r.score)
+            .collect();
+        assert_eq!(given, [Some(10.0)]);
+    }
+
+    #[test]
+    fn only_sections_on_its_reception_are_read() {
+        let prose = r#"Nick Kent of ''Mojo'' called it "a record made in a haunted house".<ref name="Kent"/>"#;
+        for heading in ["Reception", "Release and reviews", "Legacy", "Reappraisal"] {
+            assert_eq!(quoted_under(heading, prose).len(), 1, "{heading}");
+        }
+        for heading in ["Recording", "Songs", "Release"] {
+            assert_eq!(quoted_under(heading, prose), [], "{heading}");
+        }
+        let inside = format!("=== Contemporary ===\n{prose}\n== Tour ==\n");
+        assert_eq!(quoted(&inside).len(), 1);
+    }
+
+    #[test]
+    fn a_quotation_is_an_opinion_and_no_title_or_scrap() {
+        for quotation in [
+            "a record of rare and lasting beauty",
+            "Sufjan Stevens' new album, Carrie & Lowell, is his best",
+            "a bit of an Essential Slowdive in itself",
+        ] {
+            assert!(opinion("He called it ", quotation), "{quotation}");
+        }
+        for quotation in [
+            "dated and very, very long",
+            "The 500 Greatest Albums of All Time",
+            "Exit Music (For a Film) and Let Down",
+            "Songs from the Big Chair",
+            "a \u{e000} of rare and lasting beauty",
+        ] {
+            let short = quotation.starts_with("dated");
+            assert_eq!(opinion("He called it ", quotation), short, "{quotation}");
+        }
+        assert!(!opinion("He called it ", "dated ... and very long"));
+    }
+
+    #[test]
+    fn what_a_critic_did_not_find_is_not_what_they_think() {
+        let said = "aspirational rock and roll swagger";
+        for before in [
+            "He felt that it lacked ",
+            "He found that instead of ",
+            "He said that it didn't have ",
+            "He liked it, in its flouting of ",
+            "He put it on a list of ",
+            "He said it lacked \"tunes\" and ",
+            "He liked the song \"Inertia Creeps\", saying it had ",
+        ] {
+            assert!(!opinion(before, said), "{before}");
+        }
+        for before in [
+            "He called it ",
+            "Though he did not like the first, he found ",
+            "He said it lacked \"tunes\" but had ",
+            "He said it \"never drags\" and has ",
+        ] {
+            assert!(opinion(before, said), "{before}");
+        }
+    }
+
+    #[test]
+    fn the_longest_quotation_in_the_first_sentence_is_given() {
+        let prose = r#"Nick Kent of ''Mojo'' called it "a very good record indeed" and "a record to be played for twenty years".<ref name="Kent"/> Kent of ''Mojo'' later said "it is a record that I was too kind to in those days".<ref name="Kent"/>"#;
+        assert_eq!(
+            quoted(prose),
+            one("Mojo", "a record to be played for twenty years")
+        );
+        let long = "good and ".repeat(60);
+        let prose = format!(r#"Nick Kent of ''Mojo'' called it "{long}bad".<ref name="Kent"/>"#);
+        let cut = &quoted(&prose)[0].1;
+        assert!(cut.ends_with('…') && cut.chars().count() <= EXCERPT + 1);
+    }
+
+    #[test]
+    fn a_publication_is_not_another_with_a_longer_name() {
+        for (text, publication) in [
+            ("Kemp, in Rolling Stone, called it", "Rolling Stone"),
+            ("Rolling Stone's Mark Kemp", "Rolling Stone"),
+            ("In a 2011 Guardian article", "The Guardian"),
+            ("In The Times, she", "The Times"),
+            ("Writing in Q, he", "Q (US)"),
+        ] {
+            assert!(names(text, publication), "{text}");
+        }
+        for (text, publication) in [
+            ("In The Rolling Stone Album Guide, he", "Rolling Stone"),
+            ("Writing in the Los Angeles Times, she", "The Times"),
+            ("The rapper Q-Tip said", "Q"),
+            ("It won the Mojo Award", "Mojo"),
+            ("It has the spin of a machine", "Spin"),
+        ] {
+            assert!(!names(text, publication), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_sentence_ends_outside_its_quotations_and_after_its_citations() {
+        let text =
+            "R. Kelly met St. Vincent. He said \"Go. Now.\"\u{f0000} She went. \"No\", he said.";
+        let quotations = quotations(text).expect("they pair up");
+        let sentences: Vec<&str> = sentences(text, &quotations)
+            .into_iter()
+            .map(|s| text[s].trim())
+            .collect();
+        assert_eq!(
+            sentences,
+            [
+                "R. Kelly met St. Vincent.",
+                "He said \"Go. Now.\"\u{f0000}",
+                "She went.",
+                "\"No\", he said."
+            ]
+        );
+    }
+
+    #[test]
+    fn marks_that_do_not_pair_up_say_nothing() {
+        assert_eq!(quotations("A 12\" single called \"X\""), None);
+        assert_eq!(quotations("The 12\" and the 7\" singles"), None);
+        assert_eq!(quotations("Called \"X\".").map(|q| q.len()), Some(1));
+    }
+
+    #[test]
+    fn markup_in_a_quotation_is_what_it_shows() {
+        let prose = r#"Nick Kent of ''Mojo'' [[File:X.jpg|thumb|"A [[band]]"]] said “''[[OK Computer|It]]''{{'}}s{{nbsp}}a 'great' record{{snd}}{{sic|definately}} [[one]] of{{efn|Or not.}} theirs”.<ref name="Kent"/>"#;
+        assert_eq!(
+            quoted(prose),
+            one("Mojo", "It's a 'great' record – definately one of theirs")
+        );
     }
 }
