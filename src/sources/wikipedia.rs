@@ -20,9 +20,9 @@ const CHARGES: [&str; 6] = [
     "misconduct",
     "lawsuit",
 ];
-/// Words that turn a charge after them into a cause: "Campaign against racist
-/// policing".
-const OPPOSED: [&str; 5] = ["anti", "against", "opposition", "opposing", "fighting"];
+/// Words beside a charge that put it on somebody else: "Campaign against racist
+/// policing", "Allegations against a director".
+const OPPOSED: [&str; 5] = ["against", "opposition", "opposing", "fighting", "activis"];
 
 pub struct Wikipedia;
 
@@ -141,13 +141,13 @@ fn controversial(heading: &str) -> bool {
         return true;
     }
     let words: Vec<&str> = super::words(&heading).collect();
-    words
-        .iter()
-        .position(|word| CHARGES.iter().any(|charge| word.starts_with(charge)))
-        .is_some_and(|at| {
-            !words[..at].iter().any(|word| OPPOSED.contains(word))
-                && !words[at..].iter().any(|word| word.starts_with("activis"))
-        })
+    let any = |starts: &[&str]| {
+        words
+            .iter()
+            .any(|word| starts.iter().any(|start| word.starts_with(start)))
+    };
+    // Whole, since "antisemitism" begins with it.
+    any(&CHARGES) && !any(&OPPOSED) && !words.contains(&"anti")
 }
 
 struct Section<'a> {
@@ -211,7 +211,6 @@ mod tests {
             "Legal issues",
             "Antisemitism and Nazism",
             "Abuse allegations",
-            "Allegations against Smith",
             "Racist comments",
         ] {
             assert!(controversial(heading), "{heading}");
@@ -221,6 +220,8 @@ mod tests {
             "Public image",
             "Anti-racist activism",
             "Campaign against antisemitism",
+            "Sexual harassment allegations against Lars von Trier",
+            "Anti-racist work",
             "Scandal",
             "Assault and recovery",
             "2009–2012: Third album, lawsuit and world tour",
