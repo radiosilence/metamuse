@@ -201,6 +201,23 @@ async fn an_artist_is_found_by_name_and_then_served_without_asking_anybody() {
 }
 
 #[tokio::test]
+async fn what_a_source_no_longer_asked_said_does_not_age_an_answer() {
+    let test = Test::stocked().await;
+    let before = test.one(radiohead(), LONG).await;
+    let left = |c: &mut rusqlite::Connection| {
+        c.execute(
+            "INSERT INTO facts (entity_id, source, outcome, fetched_at, expires_at)
+             SELECT id, 'discogs', 'failed', 0, 0 FROM entities",
+            [],
+        )
+    };
+    assert_eq!(test.service.db.run(left).await.unwrap(), 1);
+    let after = test.one(radiohead(), LONG).await;
+    assert_eq!(after.status, LookupStatus::Ready);
+    assert_eq!(after.expires_at, before.expires_at);
+}
+
+#[tokio::test]
 async fn a_name_two_artists_share_is_ambiguous_and_lists_them() {
     let test = Test::new().await;
     test.sources.on(

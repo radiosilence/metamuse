@@ -106,8 +106,8 @@ fn merge(item: &Value, subjects: &[Subject], answers: &mut [Option<Found>]) {
         logo: first("P154"),
         deezer: number("P2722"),
         apple: number("P2850"),
-        // An artist's, or an album's master.
-        discogs: number("P1953").or_else(|| number("P1954")),
+        discogs_artist: number("P1953"),
+        discogs_master: number("P1954"),
     };
     let name = item["labels"]["en"]["value"].as_str().map(String::from);
     for (subject, answer) in subjects.iter().zip(answers) {

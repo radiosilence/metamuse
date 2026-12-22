@@ -205,7 +205,8 @@ async fn open(store: Store) -> Result<(api::MusicSchema, tokio::task::JoinSet<()
         // Several spellings lead to one thing, and a ref is small.
         refs: store.max_entities.saturating_mul(3),
     };
-    let sources = sources::registry(store.discogs_token.filter(|token| !token.is_empty()));
+    let discogs = store.discogs_token.map(|token| token.trim().to_string());
+    let sources = sources::registry(discogs.filter(|token| !token.is_empty()));
     let revised = sources.clone();
     db.run(move |c| {
         let tx = store::write(c)?;

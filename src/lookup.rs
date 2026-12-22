@@ -370,7 +370,11 @@ impl Service {
             Held::Nothing => false,
             Held::Entity(None) | Held::Ref(None, _) => true,
             Held::Ref(Some(r), _) if r.expires_at == SUPERSEDED => true,
-            Held::Entity(Some(entity)) | Held::Ref(_, Some(entity)) => {
+            Held::Entity(Some(mut entity)) | Held::Ref(_, Some(mut entity)) => {
+                // Nobody renews what a source said that is no longer asked.
+                entity
+                    .facts
+                    .retain(|f| self.sources.iter().any(|s| s.name() == f.source));
                 self.outstanding(entity).next().is_some()
             }
             Held::Ref(Some(r), None) => match r.outcome {
@@ -500,9 +504,9 @@ impl Service {
                 }
             }
         }
-        // What names no licence stands in for an article.
+        // The others stand in for an article.
         if all.texts.iter().any(|text| text.source == "Wikipedia") {
-            all.texts.retain(|text| text.licence.is_some());
+            all.texts.retain(|text| text.source == "Wikipedia");
         }
         let name = all.name.take().or(entity.name)?;
         Some(Known {

@@ -44,18 +44,16 @@ impl Source for Discogs {
             let mut answers = Vec::with_capacity(subjects.len());
             for subject in subjects {
                 let described = subject.ids.wikipedia.is_some();
-                let Some(id) = subject.ids.discogs.as_deref() else {
+                let ids = &subject.ids;
+                let (path, page, id) = match subject.kind {
+                    // An artist has nothing here but the profile.
+                    Kind::Artist if described => ("artists", "artist", None),
+                    Kind::Artist => ("artists", "artist", ids.discogs_artist.as_deref()),
+                    Kind::Album => ("masters", "master", ids.discogs_master.as_deref()),
+                };
+                let Some(id) = id else {
                     answers.push(None);
                     continue;
-                };
-                let (path, page) = match subject.kind {
-                    // An artist has nothing here but the profile.
-                    Kind::Artist if described => {
-                        answers.push(None);
-                        continue;
-                    }
-                    Kind::Artist => ("artists", "artist"),
-                    Kind::Album => ("masters", "master"),
                 };
                 let answer: Option<Page> = net
                     .get(HOST, &format!("/{path}/{id}"), &[("token", &self.token)])
@@ -90,43 +88,73 @@ fn found(page: Page, url: String, described: bool) -> Option<Found> {
     (found != Found::default()).then_some(found)
 }
 
-/// The text without its markup. A sentence that refers to something by number
-/// alone, as `[a123]`, would have a hole in it and is left out.
+/// Stands where the text refers to something by number alone, as `[a123]`.
+const UNNAMED: char = '\u{0}';
+
+/// The text without its markup. A sentence with something unnamed in it would
+/// have a hole there and is left out.
 fn shown(text: &str) -> String {
     let mut kept = Vec::new();
     for line in text.lines() {
-        let sentences: Vec<String> = line.split_inclusive(". ").filter_map(plain).collect();
-        let line = sentences.concat();
-        if !line.trim().is_empty() {
-            kept.push(line.trim().to_string());
+        let line = plain(line);
+        let mut whole = String::new();
+        let mut sentence = String::new();
+        for part in line.split_inclusive(". ") {
+            sentence.push_str(part);
+            if !abbreviated(part) {
+                let sentence = std::mem::take(&mut sentence);
+                if !sentence.contains(UNNAMED) {
+                    whole.push_str(&sentence);
+                }
+            }
+        }
+        if !sentence.contains(UNNAMED) {
+            whole.push_str(&sentence);
+        }
+        if !whole.trim().is_empty() {
+            kept.push(whole.trim().to_string());
         }
     }
     kept.join("\n\n")
 }
 
-fn plain(sentence: &str) -> Option<String> {
+/// Whether the full stop at the end is an abbreviation's or an initial's.
+fn abbreviated(part: &str) -> bool {
+    let Some(word) = part
+        .strip_suffix(". ")
+        .and_then(|p| p.split(' ').next_back())
+    else {
+        return false;
+    };
+    let word = word.trim_start_matches(['(', '"']);
+    matches!(
+        word,
+        "Mr" | "Mrs" | "Ms" | "Dr" | "St" | "Jr" | "vs" | "feat" | "ft" | "aka" | "No"
+    ) || (word.chars().count() == 1 && word.chars().all(char::is_uppercase))
+}
+
+fn plain(line: &str) -> String {
     let mut out = String::new();
-    let mut rest = sentence;
+    let mut rest = line;
     while let Some((before, after)) = rest.split_once('[') {
         out.push_str(before);
-        let Some((tag, after)) = after.split_once(']') else {
+        // Somebody's own bracket, if another opens before it closes.
+        let tag = after.split_once(']').filter(|(tag, _)| !tag.contains('['));
+        let Some((tag, after)) = tag else {
             out.push('[');
             rest = after;
             continue;
         };
         rest = after;
         match tag.split_once('=') {
-            Some(("a" | "l" | "m" | "r", name)) if !numbered(name) => {
-                out.push_str(unnumbered(name))
-            }
-            Some(("a" | "l" | "m" | "r", _)) => return None,
+            Some(("a" | "l" | "m" | "r", id)) if numbered(id) => out.push(UNNAMED),
+            Some(("a" | "l" | "m" | "r", name)) => out.push_str(unnumbered(name)),
             Some(("url", _)) => {}
             _ if matches!(
                 tag,
                 "b" | "/b" | "i" | "/i" | "u" | "/u" | "s" | "/s" | "url" | "/url"
             ) => {}
-            _ if tag.strip_prefix(['a', 'l', 'm', 'r']).is_some_and(numbered) => return None,
-            // Somebody's own brackets.
+            _ if tag.strip_prefix(['a', 'l', 'm', 'r']).is_some_and(numbered) => out.push(UNNAMED),
             _ => {
                 out.push('[');
                 out.push_str(tag);
@@ -135,7 +163,7 @@ fn plain(sentence: &str) -> Option<String> {
         }
     }
     out.push_str(rest);
-    Some(out)
+    out
 }
 
 fn numbered(id: &str) -> bool {
@@ -171,6 +199,14 @@ mod tests {
             shown("Recorded [sic] in 1994 [live"),
             "Recorded [sic] in 1994 [live"
         );
+        assert_eq!(
+            shown("Members of [a=Mr. Bungle] and [a=Dr. Dre]."),
+            "Members of Mr. Bungle and Dr. Dre."
+        );
+        assert_eq!(
+            shown("Live [with [a=Low (2)] on drums] in 1994."),
+            "Live [with Low on drums] in 1994."
+        );
         assert_eq!(shown("One.\r\n\r\nTwo."), "One.\n\nTwo.");
     }
 
@@ -181,6 +217,11 @@ mod tests {
             "A band from Oxford. Split in 2004."
         );
         assert_eq!(shown("Released on [l=99]."), "");
+        assert_eq!(
+            shown("Produced by Dr. [a123] in 1999. Loud."),
+            "Loud.",
+            "the sentence does not end at the abbreviation"
+        );
     }
 
     #[test]
