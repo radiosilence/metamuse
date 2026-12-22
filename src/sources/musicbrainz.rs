@@ -235,11 +235,13 @@ struct Records {
     albums: Vec<AlbumHit>,
 }
 
-/// Albums and EPs an artist is credited with.
+/// Official albums and EPs an artist is credited with.
 pub async fn records(net: &Net, artist: &str) -> Result<Vec<Candidate>, FetchError> {
     let query = [
         ("artist", artist),
         ("type", "album|ep"),
+        // Without bootlegs, which can be nine in ten.
+        ("release-group-status", "website-default"),
         ("limit", SEARCHED),
         ("fmt", "json"),
     ];

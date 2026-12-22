@@ -95,7 +95,7 @@ async fn somebody_asking_goes_ahead_of_a_request_nobody_is_waiting_for() {
 async fn the_other_records_of_an_artist_are_fetched_and_lead_no_further() {
     let test = Test::idle().await;
     test.sources.on(
-        "musicbrainz.org/ws/2/release-group",
+        "musicbrainz.org/ws/2/release-group?release-group-status=website-default",
         json!({"release-groups": [
             {"id": OK_COMPUTER, "title": "OK Computer", "primary-type": "Album"},
             {"id": "live", "title": "I Might Be Wrong", "secondary-types": ["Live"]}

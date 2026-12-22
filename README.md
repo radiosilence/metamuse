@@ -113,7 +113,7 @@ Every text and picture names its source, and its licence where it has one. Pictu
 **`serve` sends requests of its own accord.** Once nobody has asked a source for anything for 30 seconds, metamuse asks it about what is held, in this order:
 
 1. Artists and albums that somebody asked for in the last 90 days and whose answer has expired, was never given, or is from before an upgrade that improved the source. Those asked for latest come first.
-2. The other albums and EPs of the artists among them, without live records and compilations, and up to 50 for each artist. They lead to nothing further.
+2. The other albums and EPs of the artists among them, without bootlegs, live records and compilations, and up to 50 for each artist. They lead to nothing further.
 
 None of this delays a lookup or counts towards `retryAfterMs`. An idle request is dropped as soon as somebody asks the same source for something. Idle work keeps to a quarter of each source's pace, and leaves a source alone for ten minutes after it refuses a request, then for twice as long each time, up to a day.
 
