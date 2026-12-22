@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.0
+
+### Added
+
+- **Sources that were down are named.** `unavailable` on an artist or album lists the sources that could not be asked and have never answered, so a client keeping a copy can tell a picture or text that does not exist from one that could not be fetched.
+
 ## 0.8.0
 
 ### Added
