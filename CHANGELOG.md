@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.0
+
+### Added
+
+- **What has changed since a position.** `changes(after:)` lists the artists, albums and names that are now answered differently or have been finished, so that a program with its own copy of answers need not ask about everything each time. The README says what it still has to ask about, and how often.
+
+### Fixed
+
+- **Similar artists.** One artist without a name in what ListenBrainz sends no longer loses all the others.
+
 ## 0.7.1
 
 ### Changed
