@@ -88,23 +88,46 @@ const CRIMES: [&str; 9] = [
     "rape",
     "sexual",
 ];
+/// The same in the heading of a chapter, where racism or antisemitism beside a
+/// record and a tour is as often what the artist met with.
+const CHAPTER_CHARGES: [&str; 3] = ["allegation", "accusation", "misconduct"];
 /// How the words begin that a paragraph about a charge has in it.
-const CHARGED: [&str; 5] = ["alleg", "accus", "antisemit", "racis", "misconduct"];
-/// And those of one after it on what was answered or came of it, without which
-/// the charge would be told from one side.
-const ANSWERED: [&str; 12] = [
+const CHARGED: [&str; 12] = [
+    "abus",
+    "accusa",
+    "accuse",
+    "accusi",
+    "allegat",
+    "alleged",
+    "alleges",
+    "alleging",
+    "assault",
+    "harass",
+    "misconduct",
+    "rape",
+];
+/// And those of one after it on what was answered, without which the charge
+/// would be told from one side.
+const ANSWERED: [&str; 14] = [
     "acquit",
     "apolog",
-    "charges",
-    "cleared",
-    "convict",
+    "charged",
+    "countersu",
     "defam",
     "denial",
     "denie",
-    "dismiss",
+    "deny",
+    "false",
     "investigat",
-    "settle",
+    "lawsuit",
+    "plead",
     "sued",
+    "withdr",
+];
+/// And of one directly after it on what came of it. They are common in any
+/// account of a career.
+const ENDED: [&str; 6] = [
+    "charges", "cleared", "convict", "dismiss", "respon", "settle",
 ];
 /// Words beside a charge that put it on somebody else: "Campaign against racist
 /// policing", "Allegations against a director".
@@ -212,6 +235,11 @@ fn biography(page: &Value) -> Option<String> {
     let mut told = sections.first()?.text.clone();
     let headings: Vec<_> = sections.iter().map(|s| (s.level, s.heading)).collect();
     let disputed = disputed(&headings);
+    let artist = page["title"].as_str().unwrap_or_default();
+    let charged: Vec<&str> = charged(&sections, artist)
+        .into_iter()
+        .flat_map(|(_, paragraphs)| paragraphs)
+        .collect();
     let numbered: Vec<_> = sections.iter().enumerate().skip(1).collect();
     for section in numbered.chunk_by(|_, (_, next)| next.level > 2) {
         if length(&told) >= BRIEF {
@@ -224,7 +252,8 @@ fn biography(page: &Value) -> Option<String> {
             .iter()
             .filter(|(_, part)| !listed(part.heading))
             .filter(|(i, _)| !disputed.iter().any(|range| range.contains(i)))
-            .flat_map(|(_, part)| paragraphs(&part.text));
+            .flat_map(|(_, part)| paragraphs(&part.text))
+            .filter(|paragraph| !charged.iter().any(|told| told.contains(paragraph)));
         for paragraph in paragraphs {
             let room = BIOGRAPHY.saturating_sub(length(&told));
             let fits = length(paragraph) <= room;
@@ -389,22 +418,72 @@ async fn elsewhere(net: &Net, page: &Value, held: &mut Vec<Controversy>) -> Resu
 /// nothing else from them.
 fn in_chapters(page: &Value) -> Vec<Controversy> {
     let sections = sections(page["extract"].as_str().unwrap_or_default());
-    let charged = sections.iter().filter(|section| {
-        let heading = section.heading.to_lowercase();
-        chapter(&heading) && begins(&heading, &CHARGES) && !opposed(&heading)
-    });
-    let told = charged.filter_map(|section| {
-        let mut paragraphs: Vec<&str> = Vec::new();
-        for paragraph in section.text.lines() {
+    let artist = page["title"].as_str().unwrap_or_default();
+    charged(&sections, artist)
+        .into_iter()
+        .filter_map(|(heading, paragraphs)| {
+            let anchor = format!("#{}", heading.replace(' ', "_"));
+            controversy(page, heading, paragraphs.join("\n"), &anchor)
+        })
+        .collect()
+}
+
+/// The headings of those chapters, each with the paragraphs about the charge.
+fn charged<'a>(sections: &'a [Section<'_>], artist: &str) -> Vec<(&'a str, Vec<&'a str>)> {
+    let mut found = Vec::new();
+    for (i, section) in sections.iter().enumerate() {
+        if !names_charge(section.heading, artist) {
+            continue;
+        }
+        let inside = sections[i + 1..]
+            .iter()
+            .take_while(|s| s.level > section.level);
+        let mut kept: Vec<&str> = Vec::new();
+        let mut follows = false;
+        for paragraph in std::iter::once(section)
+            .chain(inside)
+            .flat_map(|s| s.text.lines())
+        {
             let lower = paragraph.to_lowercase();
-            if begins(&lower, &CHARGED) || (!paragraphs.is_empty() && begins(&lower, &ANSWERED)) {
-                paragraphs.push(paragraph);
+            let answers = !kept.is_empty() && begins(&lower, &ANSWERED);
+            follows = begins(&lower, &CHARGED) || answers || (follows && begins(&lower, &ENDED));
+            if follows {
+                kept.push(paragraph);
             }
         }
-        let anchor = format!("#{}", section.heading.replace(' ', "_"));
-        controversy(page, section.heading, paragraphs.join("\n"), &anchor)
-    });
-    told.collect()
+        if !kept.is_empty() && !kept.iter().any(|told| accuses(told, artist)) {
+            found.push((section.heading, kept));
+        }
+    }
+    found
+}
+
+/// Whether a chapter's heading lists a charge, and not one that it says is
+/// against somebody else.
+fn names_charge(heading: &str, artist: &str) -> bool {
+    let heading = heading.to_lowercase();
+    let artist = bare(artist).to_lowercase();
+    chapter(&heading)
+        && items(&heading).into_iter().any(|item| {
+            let own = item.split_once("against ").is_some_and(|(_, whom)| {
+                let whom = words(whom).next();
+                whom.is_some_and(|whom| words(&artist).any(|word| word == whom))
+            });
+            begins(item, &CHAPTER_CHARGES) && (own || !opposed(item))
+        })
+}
+
+/// Whether a text has the artist making the charge: "Glass alleged that".
+fn accuses(text: &str, artist: &str) -> bool {
+    let (text, artist) = (text.to_lowercase(), bare(artist).to_lowercase());
+    let said: Vec<&str> = words(&text).collect();
+    said.windows(2).any(|pair| {
+        words(&artist).any(|word| word == pair[0])
+            && [
+                "accused", "accuses", "accusing", "alleged", "alleges", "alleging",
+            ]
+            .contains(&pair[1])
+    })
 }
 
 /// The articles named in notes on one side of the artist, in order.
@@ -789,36 +868,69 @@ mod tests {
         assert!(controversial("Murder conviction", &["Later life"]));
     }
 
+    /// What is given from one chapter of the article on Dan Smith.
+    fn charge(heading: &str, chapter: &str) -> Option<String> {
+        let extract =
+            format!("A singer.\n== {heading} ==\n{chapter}\n== Later ==\nHe was accused.");
+        let mut found = in_chapters(&page("Dan Smith", &extract));
+        assert!(found.len() < 2);
+        found.pop().map(|found| found.text)
+    }
+
     #[test]
     fn a_chapter_that_names_a_charge_gives_what_it_says_of_it() {
-        let chapter = "A record was planned.\nCat alleged that Dan had hurt her.\n\
-                       The tour was cancelled.\nDan denied it, and sued her.\nThey rested.";
-        let read = |heading: &str| {
-            in_chapters(&page("Band", &format!("Two.\n== {heading} ==\n{chapter}")))
-        };
-        let found = read("2017: Fifth album, allegations from Cat and cancelled dates");
-        assert_eq!(found.len(), 1);
+        let heading = "2017: Fifth album, allegations and tour";
         assert_eq!(
-            found[0].text,
-            "Cat alleged that Dan had hurt her.\nDan denied it, and sued her."
+            charge(
+                heading,
+                "They grew accustomed to acclaim for Allegiance.\nCat alleged that he had hurt her.\n\
+                 The case was settled.\nThe tour was cancelled.\nHe dismissed his drummer.\n\
+                 Smith called it false, and filed a lawsuit.\nHe rested."
+            )
+            .as_deref(),
+            Some(
+                "Cat alleged that he had hurt her.\nThe case was settled.\n\
+                 Smith called it false, and filed a lawsuit."
+            )
         );
-        assert!(
-            found[0]
-                .url
-                .ends_with("#2017:_Fifth_album,_allegations_from_Cat_and_cancelled_dates")
+        assert_eq!(charge(heading, "He toured."), None);
+        assert_eq!(
+            charge(
+                heading,
+                "=== Statement ===\nCat said he abused her.\n=== Response ===\nHe denied it."
+            )
+            .as_deref(),
+            Some("Cat said he abused her.\nHe denied it.")
         );
-        for heading in [
-            "2017: Fifth album and cancelled dates",
-            "2017: Allegations against a promoter",
-            "2017–2018: Lawsuit and tour",
+    }
+
+    #[test]
+    fn a_chapter_is_read_only_for_a_charge_against_the_artist() {
+        let told = "Cat was accused of nothing, and he of abuse.";
+        for (heading, given) in [
+            ("2017: Fifth album and allegations against Smith", true),
+            (
+                "2019: Tour against knife crime, misconduct allegations",
+                true,
+            ),
+            ("2017–2019: Tour and accusations", true),
+            ("2017: Allegations against a promoter", false),
+            ("2017: Fifth album and cancelled dates", false),
+            ("2017–2018: Lawsuit and tour", false),
+            ("2018–2019: Racist abuse, third album and tour", false),
         ] {
-            assert!(read(heading).is_empty(), "{heading}");
+            assert_eq!(charge(heading, told).is_some(), given, "{heading}");
         }
-        let quiet = page(
-            "Band",
-            "Two.\n== 2017: Allegations and tour ==\nThey toured.",
+        let accuser = "In October Smith alleged that a producer had abused him.";
+        assert_eq!(charge("2017: Abuse allegations and tour", accuser), None);
+    }
+
+    #[test]
+    fn a_charge_is_not_in_the_biography_too() {
+        let extract = format!(
+            "Two.\n== 2017: Debut and allegations ==\n{FORMED}\nCat alleged that they had stolen from her."
         );
-        assert!(in_chapters(&quiet).is_empty());
+        assert_eq!(told(&extract), ["Two.", FORMED]);
     }
 
     #[test]
