@@ -85,6 +85,8 @@ pub struct Known {
     pub mbid: String,
     pub name: String,
     pub all: Found,
+    /// The sources that could not be asked and never have answered.
+    pub unavailable: Vec<&'static str>,
 }
 
 /// Who is asking, as far as fairness needs to know.
@@ -487,10 +489,15 @@ impl Service {
     /// something has given it a name.
     fn merge(&self, mut entity: Entity) -> Option<Known> {
         let mut all = Found::default();
+        let mut unavailable = Vec::new();
         for source in self.sources.iter() {
             let Some(fact) = entity.facts.iter_mut().find(|f| f.source == source.name()) else {
                 continue;
             };
+            // A failure is stored only where no answer is held.
+            if fact.outcome == Outcome::Failed {
+                unavailable.push(source.name());
+            }
             let Some(found) = fact.found.take() else {
                 continue;
             };
@@ -537,6 +544,7 @@ impl Service {
             mbid: entity.mbid,
             name,
             all,
+            unavailable,
         })
     }
 }
