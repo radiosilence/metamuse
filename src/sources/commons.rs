@@ -24,7 +24,7 @@ const THUMBNAIL: &str = "960";
 const MIN_SIDE: i64 = 300;
 const MAX_IMAGES: usize = 20;
 /// With this many photographs said to be of the artist, the category is not read.
-const ENOUGH: usize = 5;
+const ENOUGH: usize = 10;
 /// A picture of more things than this is a collage, a poster or a mistake.
 const MAX_DEPICTED: usize = 5;
 /// Properties in a file's structured data. The second is copied from what the
@@ -108,7 +108,7 @@ impl Source for Commons {
                 }
                 let category = ids.commons_category.as_deref();
                 let name = category.or(ids.wikipedia.as_deref()).unwrap_or_default();
-                let mut pages = Vec::new();
+                let mut described = Vec::new();
                 if let Some(item) = &ids.wikidata {
                     let query = [
                         ("generator", "search"),
@@ -119,11 +119,12 @@ impl Source for Commons {
                         ("gsrnamespace", "6"),
                         ("gsrlimit", "50"),
                     ];
-                    pages = files(net, &query).await?;
-                    pages.retain(|p| depicts(p, item, name) && image(p, logo).is_some());
+                    described = files(net, &query).await?;
+                    described.retain(|p| depicts(p, item, name) && image(p, logo).is_some());
                 }
+                let mut undescribed = Vec::new();
                 if let Some(category) = category
-                    && pages.len() < ENOUGH
+                    && described.len() < ENOUGH
                 {
                     let query = [
                         ("generator", "categorymembers"),
@@ -131,14 +132,11 @@ impl Source for Commons {
                         ("gcmtype", "file"),
                         ("gcmlimit", "50"),
                     ];
-                    let undescribed = files(net, &query).await?;
-                    pages.extend(
-                        undescribed
-                            .into_iter()
-                            .filter(|p| photographic(p, category)),
-                    );
+                    undescribed = files(net, &query).await?;
+                    undescribed.retain(|p| photographic(p, category));
                 }
-                for found in varied(pages, name).iter().filter_map(|p| image(p, logo)) {
+                let pages = [varied(described, name), varied(undescribed, name)].concat();
+                for found in pages.iter().filter_map(|p| image(p, logo)) {
                     if !images.iter().any(|i| i.url == found.url) {
                         images.push(found);
                     }
