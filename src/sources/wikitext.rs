@@ -17,6 +17,7 @@ use std::collections::HashMap;
 
 use jiff::fmt::strtime;
 
+use super::quotations::{self, Keys};
 use crate::model::Review;
 
 const TABLES: &[&str] = &["music ratings", "album ratings", "album reviews"];
@@ -26,7 +27,7 @@ const MAX_ROWS: usize = 30;
 pub fn reviews(source: &str, article: &str) -> Vec<Review> {
     let source = without(source, "<!--", "-->");
     let citations = citations(&source);
-    let mut reviews: Vec<Review> = Vec::new();
+    let mut reviews: Vec<(Review, Keys)> = Vec::new();
     for table in templates(&source).filter(|t| TABLES.contains(&t.name.as_str())) {
         // Aggregators have parameters of their own.
         for (key, publication, best) in [
@@ -34,10 +35,11 @@ pub fn reviews(source: &str, article: &str) -> Vec<Review> {
             ("adm", "AnyDecentMusic?", 10.0),
         ] {
             if let Some(cell) = table.get(key)
-                && let Some(mut review) = review(publication.into(), cell, &citations, article)
+                && let Some((mut review, _)) = review(publication.into(), cell, &citations, article)
             {
                 review.best = review.score.and(review.best.or(Some(best)));
-                reviews.push(review);
+                // An average has nobody's words.
+                reviews.push((review, Keys::new()));
             }
         }
         for row in 1..=MAX_ROWS {
@@ -50,7 +52,8 @@ pub fn reviews(source: &str, article: &str) -> Vec<Review> {
             }
         }
     }
-    reviews
+    quotations::give(&mut reviews, &source, &citations);
+    reviews.into_iter().map(|(review, _)| review).collect()
 }
 
 /// A publication that reviewed the album twice has both scores in one cell, a
@@ -60,11 +63,11 @@ fn verdicts(
     cell: &str,
     citations: &HashMap<String, String>,
     article: &str,
-) -> Vec<Review> {
+) -> Vec<(Review, Keys)> {
     let read = |cell: &str| review(publication.to_string(), cell, citations, article);
-    let each: Option<Vec<Review>> = lines(cell)
+    let each: Option<Vec<_>> = lines(cell)
         .into_iter()
-        .map(|line| read(line).filter(|r| r.score.is_some()))
+        .map(|line| read(line).filter(|(r, _)| r.score.is_some()))
         .collect();
     each.unwrap_or_else(|| read(cell).into_iter().collect())
 }
@@ -89,7 +92,7 @@ fn review(
     cell: &str,
     citations: &HashMap<String, String>,
     article: &str,
-) -> Option<Review> {
+) -> Option<(Review, Keys)> {
     let refs = refs(cell);
     let mut verdict = cell.to_string();
     for r in &refs {
@@ -107,7 +110,16 @@ fn review(
     if rating.is_none() && citation.url.is_none() {
         return None;
     }
-    Some(Review {
+    let cited = refs
+        .iter()
+        .flat_map(|r| keys(r, citations))
+        .chain(
+            templates(cell)
+                .filter(|t| quotations::SHORT.contains(&t.name.as_str()))
+                .map(|t| short(&t)),
+        )
+        .collect();
+    let review = Review {
         publication,
         // A review cited from a printed magazine has no address of its own.
         url: citation.url.unwrap_or_else(|| article.to_string()),
@@ -117,7 +129,54 @@ fn review(
         author: citation.author,
         published_at: citation.date,
         ..Review::default()
-    })
+    };
+    Some((review, cited))
+}
+
+/// What a citation has in common with another of the same thing: the name both
+/// go by, the address, or for something printed all that is said of it.
+pub fn keys(cited: &Ref<'_>, citations: &HashMap<String, String>) -> Keys {
+    let mut keys: Keys = cited
+        .name
+        .map(|n| format!("name:{n}"))
+        .into_iter()
+        .collect();
+    let content = cited
+        .content
+        .or_else(|| citations.get(cited.name?).map(String::as_str));
+    let Some(content) = content else { return keys };
+    for t in templates(content) {
+        if quotations::SHORT.contains(&t.name.as_str()) {
+            keys.insert(short(&t));
+        } else if t.name.starts_with("cit") {
+            keys.insert(match t.get("url").filter(|url| !url.is_empty()) {
+                Some(url) => {
+                    let url = url.split_once("://").map_or(url, |(_, rest)| rest);
+                    let url = url.trim_start_matches("www.").trim_end_matches('/');
+                    format!("url:{url}")
+                }
+                None => {
+                    let said = [
+                        "last", "title", "chapter", "magazine", "work", "date", "year",
+                    ];
+                    let said = said.map(|key| t.get(key).map(text).unwrap_or_default());
+                    format!("print:{}", said.join("|")).to_lowercase()
+                }
+            });
+        }
+    }
+    keys
+}
+
+/// A citation by author and year, whatever the page.
+pub fn short(template: &Template) -> String {
+    let said: Vec<&str> = template
+        .fields
+        .iter()
+        .filter(|(key, _)| key.bytes().all(|b| b.is_ascii_digit()))
+        .map(|(_, value)| value.as_str())
+        .collect();
+    format!("short:{}", said.join("|")).to_lowercase()
 }
 
 /// A verdict as printed, and as a number out of another where it is one.
@@ -278,15 +337,15 @@ pub fn heading(line: &str) -> Option<(usize, &str)> {
         .then(|| (level, line[level..line.len() - level].trim()))
 }
 
-struct Template {
+pub struct Template {
     /// In lower case.
-    name: String,
+    pub name: String,
     /// In lower case, or a position from 1 where unnamed.
     fields: Vec<(String, String)>,
 }
 
 impl Template {
-    fn get(&self, key: &str) -> Option<&str> {
+    pub fn get(&self, key: &str) -> Option<&str> {
         self.fields
             .iter()
             .find(|(k, _)| k == key)
@@ -295,7 +354,7 @@ impl Template {
 }
 
 /// Every template in `source`, those inside others included.
-fn templates(source: &str) -> impl Iterator<Item = Template> {
+pub fn templates(source: &str) -> impl Iterator<Item = Template> {
     source.match_indices("{{").filter_map(|(at, _)| {
         let inner = &source[at + 2..];
         // A name is short; most templates are passed over without being read.
@@ -322,7 +381,7 @@ fn templates(source: &str) -> impl Iterator<Item = Template> {
 }
 
 /// Where the braces opened just before `inner` close.
-fn closing(inner: &str) -> Option<usize> {
+pub fn closing(inner: &str) -> Option<usize> {
     let bytes = inner.as_bytes();
     let (mut depth, mut i) = (1, 0);
     while i + 1 < bytes.len() {
@@ -372,14 +431,14 @@ fn split(body: &str) -> Vec<&str> {
     parts
 }
 
-struct Ref<'a> {
-    whole: &'a str,
-    name: Option<&'a str>,
+pub struct Ref<'a> {
+    pub whole: &'a str,
+    pub name: Option<&'a str>,
     /// `None` for `<ref name="x"/>`, which points at a definition elsewhere.
     content: Option<&'a str>,
 }
 
-fn refs(source: &str) -> Vec<Ref<'_>> {
+pub fn refs(source: &str) -> Vec<Ref<'_>> {
     let mut refs = Vec::new();
     let mut from = 0;
     while let Some(at) = source[from..].find("<ref").map(|i| from + i) {
