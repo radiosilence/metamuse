@@ -1,0 +1,1 @@
+- **Similar artists.** One artist without a name in what ListenBrainz sends no longer loses all the others.
