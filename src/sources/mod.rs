@@ -6,6 +6,7 @@ mod commons;
 mod cover_art;
 mod critiquebrainz;
 mod deezer;
+mod discogs;
 mod itunes;
 mod listenbrainz;
 pub mod musicbrainz;
@@ -76,9 +77,10 @@ pub trait Source: Send + Sync {
 }
 
 /// Every source, in the order their answers are preferred: the first with a
-/// name names the entity, and lists run in this order.
-pub fn registry() -> Vec<Arc<dyn Source>> {
-    vec![
+/// name names the entity, and lists run in this order. Discogs answers only to
+/// a token.
+pub fn registry(discogs: Option<String>) -> Vec<Arc<dyn Source>> {
+    let mut sources: Vec<Arc<dyn Source>> = vec![
         Arc::new(musicbrainz::MusicBrainz),
         Arc::new(wikidata::Wikidata),
         Arc::new(wikipedia::Wikipedia),
@@ -92,7 +94,16 @@ pub fn registry() -> Vec<Arc<dyn Source>> {
         Arc::new(deezer::Deezer),
         Arc::new(itunes::Itunes),
         Arc::new(critiquebrainz::CritiqueBrainz),
-    ]
+    ];
+    if let Some(token) = discogs {
+        // After Bandcamp, whose notes are more often about the music.
+        let bandcamp = sources.iter().position(|s| s.name() == "bandcamp");
+        sources.insert(
+            bandcamp.map_or(sources.len(), |at| at + 1),
+            Arc::new(discogs::Discogs { token }),
+        );
+    }
+    sources
 }
 
 /// The text of a fragment of HTML, on one line.
@@ -170,7 +181,7 @@ mod tests {
     #[test]
     fn a_source_is_registered_after_the_sources_it_needs() {
         let mut seen = Vec::new();
-        for source in registry() {
+        for source in registry(Some("token".into())) {
             for need in source.needs() {
                 assert!(seen.contains(need), "{} needs {need}", source.name());
             }

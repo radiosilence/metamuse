@@ -41,7 +41,7 @@ const metamuse = createMetamuse(provider, namespace, {
 // metamuse.url is where those callers reach it.
 ```
 
-Only the pods named in `callers` can connect. `published: { hostname, key }` publishes it through Traefik as well, to whoever has the key.
+Only the pods named in `callers` can connect. `published: { hostname, key }` publishes it through Traefik as well, to whoever has the key. `discogsToken` adds Discogs to the sources.
 
 ## Asking
 
@@ -87,11 +87,12 @@ Over GET, a complete answer carries an `ETag` and a `Cache-Control` that runs un
 | Source | Gives |
 |---|---|
 | MusicBrainz | Names, genres, links, and the search that turns a name into an id |
-| Wikidata | Which article, pictures, Deezer page and Apple artist belong to an id |
+| Wikidata | Which article, pictures, Deezer page, Apple artist and Discogs page belong to an id |
 | Wikipedia | Biographies and descriptions, controversies, and the scores in an album's table of reviews, with what critics are quoted as saying |
 | Wikimedia Commons | Photographs said to depict the artist, with author and licence |
 | Cover Art Archive | Front covers |
 | Bandcamp | The start of the notes on an album's page, where it has no Wikipedia article |
+| Discogs | Styles of an album, and the profile or notes where there is no Wikipedia article. Asked only with a token in `DISCOGS_TOKEN` |
 | TheAudioDB | Pictures, logos, banners and backgrounds, and the start of its text where there is no Wikipedia article |
 | ListenBrainz | Similar artists, with their ids |
 | Deezer | An artist's picture and related artists |

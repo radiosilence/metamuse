@@ -825,7 +825,7 @@ mod tests {
             Self {
                 _dir: dir,
                 conn,
-                sources: registry(),
+                sources: registry(None),
             }
         }
 
@@ -878,7 +878,7 @@ mod tests {
     fn a_later_revision_supersedes_what_was_said_once() {
         let mut test = Test::new();
         test.ask(Kind::Artist, RADIOHEAD, INTERACTIVE, LIMITS, 1);
-        test.answer("musicbrainz", None, 1);
+        test.answer("listenbrainz", None, 1);
         test.answer("theaudiodb", None, 1);
         let expiry = |test: &Test, source: &str| {
             let facts = test.radiohead().facts;
@@ -886,7 +886,7 @@ mod tests {
             fact.expect("answered").expires_at
         };
         let revise = |test: &mut Test| {
-            let sources = registry();
+            let sources = registry(None);
             let tx = write(&mut test.conn).unwrap();
             revise(&tx, &sources, 1).unwrap();
             tx.commit().unwrap();
@@ -894,7 +894,7 @@ mod tests {
         // It is past its first revision, and nothing says which this was from.
         revise(&mut test);
         assert_eq!(expiry(&test, "theaudiodb"), SUPERSEDED);
-        assert_ne!(expiry(&test, "musicbrainz"), SUPERSEDED);
+        assert_ne!(expiry(&test, "listenbrainz"), SUPERSEDED);
         test.answer("theaudiodb", None, 2);
         revise(&mut test);
         assert_ne!(expiry(&test, "theaudiodb"), SUPERSEDED);
@@ -929,12 +929,12 @@ mod tests {
     fn a_revision_reaches_what_went_by_it_and_returns_after_a_rollback() {
         let mut test = Test::new();
         test.ask(Kind::Artist, RADIOHEAD, INTERACTIVE, LIMITS, 1);
-        let answered = ["wikidata", "wikipedia", "musicbrainz"];
+        let answered = ["wikidata", "wikipedia", "listenbrainz"];
         let mut superseded_by = |revision: i64| -> Vec<String> {
             for source in answered {
                 test.answer(source, None, 1);
             }
-            let mut sources = registry();
+            let mut sources = registry(None);
             sources.retain(|s| s.name() != "wikidata");
             sources.push(Arc::new(Wikidata(revision)));
             let tx = write(&mut test.conn).unwrap();

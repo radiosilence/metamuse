@@ -63,6 +63,10 @@ impl Source for MusicBrainz {
         "musicbrainz"
     }
 
+    fn revision(&self) -> i64 {
+        2
+    }
+
     fn host(&self) -> &'static str {
         HOST
     }
@@ -110,12 +114,16 @@ fn found(entity: Entity) -> Found {
         .iter()
         .find_map(|link| number(link.url.split_once("deezer.com/artist/")?.1));
     let apple = links.iter().find_map(|link| apple(&link.url));
+    let discogs = |page| links.iter().find_map(|link| discogs(&link.url, page));
+    let (discogs_artist, discogs_master) = (discogs("artist/"), discogs("master/"));
     Found {
         name: Some(entity.name),
         disambiguation: filled(entity.disambiguation),
         ids: Ids {
             deezer,
             apple,
+            discogs_artist,
+            discogs_master,
             ..Ids::default()
         },
         genres: genres
@@ -130,6 +138,13 @@ fn found(entity: Entity) -> Found {
 
 fn number(id: &str) -> Option<String> {
     (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then(|| id.to_string())
+}
+
+/// The number in the address of a page at Discogs, which may have a name after
+/// it.
+fn discogs(url: &str, page: &str) -> Option<String> {
+    let path = url.strip_prefix("https://www.discogs.com/")?;
+    number(path.strip_prefix(page)?.split('-').next()?)
 }
 
 /// The artist's id in an address at Apple: `/us/artist/657515`, with a name
@@ -578,5 +593,17 @@ mod tests {
     #[test]
     fn a_name_cannot_leave_its_quotation() {
         assert_eq!(phrase(r#"a" OR b\"#), r#""a\" OR b\\""#);
+    }
+
+    #[test]
+    fn a_discogs_number_is_of_the_page_asked_for() {
+        let artist = |path: &str| discogs(&format!("https://www.discogs.com/{path}"), "artist/");
+        assert_eq!(artist("artist/3840-Radiohead").as_deref(), Some("3840"));
+        assert_eq!(artist("master/29748"), None);
+        assert_eq!(artist("artist/../1"), None);
+        assert_eq!(
+            discogs("https://evil.com/www.discogs.com/artist/1", "artist/"),
+            None
+        );
     }
 }

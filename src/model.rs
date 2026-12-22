@@ -79,6 +79,11 @@ pub struct Ids {
     /// An artist in iTunes and Apple Music, which share their ids.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub apple: Option<String>,
+    /// Numbers at Discogs, where a master is a record whatever its pressings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discogs_artist: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discogs_master: Option<String>,
 }
 
 impl Ids {
@@ -92,6 +97,8 @@ impl Ids {
             logo: self.logo.or(other.logo),
             deezer: self.deezer.or(other.deezer),
             apple: self.apple.or(other.apple),
+            discogs_artist: self.discogs_artist.or(other.discogs_artist),
+            discogs_master: self.discogs_master.or(other.discogs_master),
         }
     }
 }

@@ -86,7 +86,7 @@ impl Test {
 
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("test.db")).await.unwrap();
-        let service = Service::new(db, registry(), LIMITS);
+        let service = Service::new(db, registry(None), LIMITS);
         let workers = worker::start(&service, Net::against(base));
         Self {
             service,
@@ -198,6 +198,23 @@ async fn an_artist_is_found_by_name_and_then_served_without_asking_anybody() {
         assert_eq!(again.status, LookupStatus::Ready);
     }
     assert_eq!(test.sources.asked(""), asked, "the cache was not used");
+}
+
+#[tokio::test]
+async fn what_a_source_no_longer_asked_said_does_not_age_an_answer() {
+    let test = Test::stocked().await;
+    let before = test.one(radiohead(), LONG).await;
+    let left = |c: &mut rusqlite::Connection| {
+        c.execute(
+            "INSERT INTO facts (entity_id, source, outcome, fetched_at, expires_at)
+             SELECT id, 'discogs', 'failed', 0, 0 FROM entities",
+            [],
+        )
+    };
+    assert_eq!(test.service.db.run(left).await.unwrap(), 1);
+    let after = test.one(radiohead(), LONG).await;
+    assert_eq!(after.status, LookupStatus::Ready);
+    assert_eq!(after.expires_at, before.expires_at);
 }
 
 #[tokio::test]

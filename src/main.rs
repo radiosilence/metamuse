@@ -76,6 +76,9 @@ struct Store {
     #[arg(long, env = "MAX_ENTITIES", default_value_t = 100_000,
           value_parser = clap::value_parser!(i64).range(1000..))]
     max_entities: i64,
+    /// A Discogs personal access token. Discogs is not asked without one
+    #[arg(long, env = "DISCOGS_TOKEN", hide_env_values = true)]
+    discogs_token: Option<String>,
 }
 
 #[tokio::main]
@@ -202,7 +205,8 @@ async fn open(store: Store) -> Result<(api::MusicSchema, tokio::task::JoinSet<()
         // Several spellings lead to one thing, and a ref is small.
         refs: store.max_entities.saturating_mul(3),
     };
-    let sources = sources::registry();
+    let discogs = store.discogs_token.map(|token| token.trim().to_string());
+    let sources = sources::registry(discogs.filter(|token| !token.is_empty()));
     let revised = sources.clone();
     db.run(move |c| {
         let tx = store::write(c)?;
