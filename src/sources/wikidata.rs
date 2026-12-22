@@ -1,5 +1,5 @@
-//! Wikidata: which item, Wikipedia article, Commons category, Deezer page and Apple
-//! artist belong to a MusicBrainz id. Fifty ids to a request, artists and albums mixed, so a
+//! Wikidata: which item, Wikipedia article, Commons category, Deezer page,
+//! Apple artist and Discogs page belong to a MusicBrainz id. Fifty ids to a request, artists and albums mixed, so a
 //! whole library is identified in a few hundred requests.
 
 use futures_util::future::BoxFuture;
@@ -21,7 +21,7 @@ impl Source for Wikidata {
     }
 
     fn revision(&self) -> i64 {
-        2
+        3
     }
 
     fn host(&self) -> &'static str {
@@ -106,6 +106,8 @@ fn merge(item: &Value, subjects: &[Subject], answers: &mut [Option<Found>]) {
         logo: first("P154"),
         deezer: number("P2722"),
         apple: number("P2850"),
+        discogs_artist: number("P1953"),
+        discogs_master: number("P1954"),
     };
     let name = item["labels"]["en"]["value"].as_str().map(String::from);
     for (subject, answer) in subjects.iter().zip(answers) {

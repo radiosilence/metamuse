@@ -46,6 +46,8 @@ export function createMetamuse(
      * The key is at least 16 printable characters.
      */
     published?: { hostname: string; key: pulumi.Input<string> };
+    /** A Discogs personal access token, without which Discogs is not asked. */
+    discogsToken?: pulumi.Input<string>;
     /** Artists and albums kept before those longest unasked for make way. */
     maxEntities?: number;
     /** A Secret to pull the image with, while its repository is private. */
@@ -68,6 +70,17 @@ export function createMetamuse(
       options,
     );
 
+  const discogs =
+    opts.discogsToken &&
+    new k8s.core.v1.Secret(
+      `${NAME}-discogs`,
+      {
+        metadata: { name: `${NAME}-discogs`, namespace },
+        stringData: { token: opts.discogsToken },
+      },
+      options,
+    );
+
   const deployment = new k8s.apps.v1.Deployment(
     NAME,
     {
@@ -80,8 +93,11 @@ export function createMetamuse(
         template: {
           metadata: {
             labels,
-            // A changed key restarts the pod, which reads it only at start.
-            ...(secret && { annotations: { "metamuse/key-version": secret.metadata.resourceVersion } }),
+            // A changed secret restarts the pod, which reads them only at start.
+            annotations: {
+              ...(secret && { "metamuse/key-version": secret.metadata.resourceVersion }),
+              ...(discogs && { "metamuse/discogs-version": discogs.metadata.resourceVersion }),
+            },
           },
           spec: {
             nodeSelector: { "kubernetes.io/hostname": opts.node },
@@ -130,6 +146,14 @@ export function createMetamuse(
                         {
                           name: "PUBLIC_KEY",
                           valueFrom: { secretKeyRef: { name: secret.metadata.name, key: "key" } },
+                        },
+                      ]
+                    : []),
+                  ...(discogs
+                    ? [
+                        {
+                          name: "DISCOGS_TOKEN",
+                          valueFrom: { secretKeyRef: { name: discogs.metadata.name, key: "token" } },
                         },
                       ]
                     : []),

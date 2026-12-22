@@ -67,6 +67,8 @@ const POLICIES: &[Policy] = &[
     policy("itunes.apple.com", 3100),
     // 30 requests a minute on the free key.
     policy("www.theaudiodb.com", 2100),
+    // 60 requests a minute to a token, which others may be using too.
+    policy("api.discogs.com", 2100),
     // Names no limit. Each artist's pages are at a name of their own before it.
     policy("bandcamp.com", 1000),
 ];

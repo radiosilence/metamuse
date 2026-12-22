@@ -1,0 +1,1 @@
+- **Discogs.** With a token, an album has the styles Discogs gives it, and an artist or album without a Wikipedia article has its profile or notes there.
