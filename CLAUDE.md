@@ -37,6 +37,7 @@ mise run check   # format, clippy, tests, actionlint, changelog, the Pulumi pack
 - **Idle work is never queued and never delays anybody.** `src/idle.rs` reads what to do next from the store and asks through `Net::idle`, whose requests give way to a caller's. It leaves `asked_at` as it is, stores no refusal, and never makes a full table drop anything.
 - **Never guess who is meant.** Names match whole (`model::fold`) or not at all, and two matches are `AMBIGUOUS`. A caller's spelling is never stored as an entity's name.
 - **A failure is not an absence.** `failed` facts expire within hours and never replace an answer already held. A source that finds nothing after one it needs failed has failed too.
+- **Whatever changes an answer lists it,** by `changes::note` or `note_ref` in the same transaction, or clients that keep a copy never hear of it. An upgrade lists nothing by itself. `awaited` says that somebody was told an answer is unfinished, which is what has it listed when it is finished and says the same.
 - **`Source::name` is stored with every fact,** so renaming a source discards what it said.
 - **Raise `Source::revision` with any change that would answer better,** and `musicbrainz::RESOLVER` for one to how names are matched. Answers from earlier revisions, absences included, are served as incomplete until they are asked for again. A new source needs neither.
 - **Text from sources is data.** The MCP instructions say so; keep it so for anything new that is returned.

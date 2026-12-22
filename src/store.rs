@@ -17,12 +17,15 @@ use crate::model::{Candidate, Found, Ids, Kind, Query};
 use crate::sources::musicbrainz::Resolution;
 use crate::sources::{Source, Subject};
 
+pub mod changes;
+
 /// Migrations in order; `PRAGMA user_version` counts those applied.
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_revisions.sql"),
     include_str!("../migrations/0003_idle_work.sql"),
     include_str!("../migrations/0004_generations.sql"),
+    include_str!("../migrations/0005_changes.sql"),
 ];
 /// Idle connections kept for reuse; a burst past it opens and drops extras.
 const KEEP_IDLE: usize = 8;
@@ -84,6 +87,7 @@ impl Db {
             configure(&conn)?;
             conn.pragma_update(None, "journal_mode", "WAL")?;
             migrate(&mut conn)?;
+            changes::begin(&conn)?;
             Ok(Self(Arc::new(Pool {
                 path,
                 idle: Mutex::new(vec![conn]),
@@ -206,6 +210,8 @@ pub struct Entity {
     pub name: Option<String>,
     pub mbid: String,
     pub asked_at: i64,
+    /// Whether anybody was last told that this is unfinished.
+    pub awaited: bool,
     pub facts: Vec<Fact>,
     /// Sources still to answer, and how urgently.
     pub jobs: Vec<(String, i64)>,
@@ -219,10 +225,20 @@ pub struct Fact {
     pub expires_at: i64,
 }
 
+/// Whether an answer stands, stale or not. One that is to be replaced does not,
+/// nor one that could not be given and may be now.
+pub fn counts(outcome: Outcome, expires_at: i64, now: i64) -> bool {
+    match outcome {
+        Outcome::Failed => expires_at > now,
+        _ => expires_at != SUPERSEDED,
+    }
+}
+
 /// Both answer for an id merged into another with the one that replaced it.
-const ENTITY_BY_MBID: &str = "SELECT id, name, mbid, asked_at, kind FROM entities WHERE id =
+const ENTITY_BY_MBID: &str =
+    "SELECT id, name, mbid, asked_at, kind, awaited FROM entities WHERE id =
     (SELECT coalesce(merged_into, id) FROM entities WHERE kind = ?1 AND mbid = ?2)";
-const ENTITY_BY_ID: &str = "SELECT id, name, mbid, asked_at, kind FROM entities WHERE id =
+const ENTITY_BY_ID: &str = "SELECT id, name, mbid, asked_at, kind, awaited FROM entities WHERE id =
     (SELECT coalesce(merged_into, id) FROM entities WHERE id = ?1)";
 const FACTS: &str = "SELECT f.source, f.outcome, f.body,
         CASE WHEN f.generation < r.generation THEN ?2 ELSE f.expires_at END
@@ -260,6 +276,7 @@ fn head(row: &Row<'_>) -> Result<Entity> {
         name: row.get(1)?,
         mbid: row.get(2)?,
         asked_at: row.get(3)?,
+        awaited: row.get(5)?,
         facts: Vec::new(),
         jobs: Vec::new(),
     })
@@ -293,13 +310,16 @@ pub struct Ref {
     pub candidates: Vec<Candidate>,
     pub expires_at: i64,
     pub asked_at: i64,
+    /// Whether anybody was last told that it is being looked up again.
+    pub awaited: bool,
     /// The priority it is queued at, if it is.
     pub job: Option<i64>,
 }
 
 const REF: &str = "SELECT r.id, r.outcome, r.entity_id, r.candidates,
         CASE WHEN r.generation < v.generation THEN ?3 ELSE r.expires_at END,
-        r.asked_at, (SELECT priority FROM jobs WHERE source = ?2 AND target = r.id)
+        r.asked_at, r.awaited,
+        (SELECT priority FROM jobs WHERE source = ?2 AND target = r.id)
     FROM refs r LEFT JOIN revisions v ON v.source = ?2 WHERE r.key = ?1";
 
 pub fn reference(conn: &Connection, key: &str) -> Result<Option<Ref>> {
@@ -312,7 +332,8 @@ pub fn reference(conn: &Connection, key: &str) -> Result<Option<Ref>> {
                 candidates: json(r, 3)?.unwrap_or_default(),
                 expires_at: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
                 asked_at: r.get(5)?,
-                job: r.get(6)?,
+                awaited: r.get(6)?,
+                job: r.get(7)?,
             })
         })
         .optional()
@@ -374,6 +395,10 @@ pub enum Work {
     /// Marks an entity or ref as still wanted, so it is not evicted.
     TouchEntity(i64),
     TouchRef(i64),
+    /// Has an entity or ref that somebody is being told is unfinished listed
+    /// among the changes once it is.
+    AwaitEntity(i64),
+    AwaitRef(i64),
     /// Supersedes what is known of an entity, or where a ref leads, but for
     /// what was asked too lately to have changed.
     RefreshEntity(i64),
@@ -414,7 +439,10 @@ pub fn queue(
     for item in work {
         match item {
             Work::NewEntity { kind, mbid } => {
-                add_entity(tx, *kind, mbid, None, sources, priority, limits, now)?;
+                let id = add_entity(tx, *kind, mbid, None, sources, priority, limits, now)?;
+                // Idle work may have added it since the lookup found nothing.
+                changes::awaited(tx, id)?;
+                changes::note(tx, sources, id, false, now)?;
             }
             Work::NewRef(query) => {
                 make_room(tx, "refs", limits.refs)?;
@@ -452,6 +480,12 @@ pub fn queue(
                 tx.prepare_cached("UPDATE refs SET asked_at = ?2 WHERE id = ?1")?
                     .execute([*id, now])?;
             }
+            Work::AwaitEntity(id) => {
+                changes::awaited(tx, *id)?;
+                // Its last answer may have come since the lookup read it.
+                changes::note(tx, sources, *id, false, now)?;
+            }
+            Work::AwaitRef(id) => changes::awaited_ref(tx, *id)?,
             Work::RefreshEntity(id) => {
                 tx.prepare_cached(
                     "UPDATE facts SET expires_at = ?2 WHERE entity_id = ?1 AND fetched_at < ?3",
@@ -815,6 +849,7 @@ const NEED_FAILED: &str = "SELECT max(expires_at) FROM facts
 /// Stores what a source said and takes the job off its queue.
 pub fn answer(
     tx: &Transaction<'_>,
+    sources: &[Arc<dyn Source>],
     source: &dyn Source,
     target: i64,
     found: Option<&Found>,
@@ -827,7 +862,7 @@ pub fn answer(
             .prepare_cached(NEED_FAILED)?
             .query_row(params![target, first, second], |r| r.get(0))?;
         if let Some(until) = until {
-            return give_up(tx, source.name(), target, now, until);
+            return give_up(tx, sources, source.name(), target, now, until);
         }
     }
     let (outcome, fresh_for) = match found {
@@ -837,17 +872,27 @@ pub fn answer(
         ),
         None => (Outcome::Missing, MISSING_FOR),
     };
+    let body = found.map(to_json);
+    let held: Option<String> = tx
+        .prepare_cached("SELECT body FROM facts WHERE entity_id = ?1 AND source = ?2")?
+        .query_row(params![target, source.name()], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let differs = held != body && {
+        let held = held.and_then(|held| serde_json::from_str::<Found>(&held).ok());
+        held.unwrap_or_default().shown() != found.cloned().unwrap_or_default().shown()
+    };
     tx.prepare_cached(ANSWER)?.execute(params![
         target,
         source.name(),
         outcome.as_str(),
-        found.map(to_json),
+        body,
         now,
         now + spread(fresh_for)
     ])?;
     tx.prepare_cached(DONE)?
         .execute(params![source.name(), target])?;
-    Ok(())
+    changes::note(tx, sources, target, differs, now)
 }
 
 /// Moves an entity to the id MusicBrainz merged its own into. Every source is
@@ -898,6 +943,7 @@ pub fn merged(
              WHERE (id = ?1 OR merged_into = ?1) AND id <> ?2",
         )?
         .execute([target, id])?;
+        changes::note(tx, sources, id, true, now)?;
     }
     tx.prepare_cached("DELETE FROM jobs WHERE target = ?1 AND source <> ?2")?
         .execute(params![target, RESOLVE])?;
@@ -928,6 +974,7 @@ const GIVE_UP_REF: &str = "UPDATE refs SET outcome = coalesce(outcome, 'failed')
 /// Says which: `true` when it gave up.
 pub fn failed(
     tx: &Transaction<'_>,
+    sources: &[Arc<dyn Source>],
     source: &str,
     target: i64,
     worth_retrying: bool,
@@ -947,7 +994,7 @@ pub fn failed(
             .execute(params![source, target, now + pause])?;
         return Ok(false);
     }
-    give_up(tx, source, target, now, now + FAILED_FOR)?;
+    give_up(tx, sources, source, target, now, now + FAILED_FOR)?;
     Ok(true)
 }
 
@@ -979,13 +1026,22 @@ pub fn asked_for(conn: &Connection, source: &str, target: i64) -> Result<String>
     Ok(words.unwrap_or_else(|| "dropped meanwhile".into()))
 }
 
-fn give_up(tx: &Transaction<'_>, source: &str, target: i64, now: i64, until: i64) -> Result<()> {
+fn give_up(
+    tx: &Transaction<'_>,
+    sources: &[Arc<dyn Source>],
+    source: &str,
+    target: i64,
+    now: i64,
+    until: i64,
+) -> Result<()> {
     if source == RESOLVE {
         tx.prepare_cached(GIVE_UP_REF)?
             .execute(params![target, until, now, RESOLVE])?;
+        changes::note_ref(tx, target, false)?;
     } else {
         tx.prepare_cached(GIVE_UP)?
             .execute(params![target, source, now, until])?;
+        changes::note(tx, sources, target, false, now)?;
     }
     tx.prepare_cached(DONE)?.execute(params![source, target])?;
     Ok(())
@@ -1004,6 +1060,7 @@ pub fn resolved(
     let (outcome, entity_id, candidates, valid_for) = match resolution {
         Resolution::Found { mbid, name } => {
             let kind = job.subject.kind();
+            let held = entity(tx, kind, mbid)?;
             let id = add_entity(
                 tx,
                 kind,
@@ -1014,6 +1071,14 @@ pub fn resolved(
                 limits,
                 now,
             )?;
+            // An answer that no source names goes by this, and without it is none.
+            let renamed = held.is_some_and(|held| {
+                let mut found = held.facts.iter().filter_map(|f| f.found.as_ref());
+                held.name.as_ref() != Some(name) && found.all(|f| f.name.is_none())
+            });
+            if renamed {
+                changes::note(tx, sources, id, true, now)?;
+            }
             (Outcome::Found, Some(id), None, RESOLVED_FOR)
         }
         Resolution::Ambiguous(candidates) => (
@@ -1024,6 +1089,7 @@ pub fn resolved(
         ),
         Resolution::Missing => (Outcome::Missing, None, None, MISSING_FOR),
     };
+    let meant = changes::meaning(tx, job.target)?;
     tx.prepare_cached(
         "UPDATE refs SET outcome = ?2, entity_id = ?3, candidates = ?4, expires_at = ?5,
              resolved_at = ?6,
@@ -1041,6 +1107,13 @@ pub fn resolved(
     ])?;
     tx.prepare_cached(DONE)?
         .execute(params![RESOLVE, job.target])?;
+    let differs = changes::meaning(tx, job.target)? != meant;
+    if changes::note_ref(tx, job.target, differs)?
+        && let Some(id) = entity_id
+        && !changes::finished(tx, sources, job.subject.kind(), id, now)?
+    {
+        changes::awaited(tx, id)?;
+    }
     Ok(())
 }
 
@@ -1049,37 +1122,38 @@ mod tests {
     use super::*;
     use crate::sources::registry;
 
-    const LIMITS: Limits = Limits {
+    pub const LIMITS: Limits = Limits {
         entities: 1000,
         refs: 1000,
     };
-    const RADIOHEAD: &str = "a74b1b7f-71a5-4011-9441-d0b5e4122711";
+    pub const RADIOHEAD: &str = "a74b1b7f-71a5-4011-9441-d0b5e4122711";
 
-    struct Test {
-        _dir: tempfile::TempDir,
-        conn: Connection,
-        sources: Vec<Arc<dyn Source>>,
+    pub(super) struct Test {
+        pub dir: tempfile::TempDir,
+        pub conn: Connection,
+        pub sources: Vec<Arc<dyn Source>>,
     }
 
     impl Test {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let mut conn = Connection::open(dir.path().join("test.db")).unwrap();
             configure(&conn).unwrap();
             migrate(&mut conn).unwrap();
+            changes::begin(&conn).unwrap();
             Self {
-                _dir: dir,
+                dir,
                 conn,
                 sources: registry(None),
             }
         }
 
-        fn source(&self, name: &str) -> Arc<dyn Source> {
+        pub fn source(&self, name: &str) -> Arc<dyn Source> {
             let found = self.sources.iter().find(|s| s.name() == name);
             found.expect("a registered source").clone()
         }
 
-        fn ask(&mut self, kind: Kind, mbid: &str, priority: i64, limits: Limits, now: i64) {
+        pub fn ask(&mut self, kind: Kind, mbid: &str, priority: i64, limits: Limits, now: i64) {
             let work = [Work::NewEntity {
                 kind,
                 mbid: mbid.into(),
@@ -1089,7 +1163,7 @@ mod tests {
             tx.commit().unwrap();
         }
 
-        fn radiohead(&self) -> Entity {
+        pub fn radiohead(&self) -> Entity {
             entity(&self.conn, Kind::Artist, RADIOHEAD)
                 .unwrap()
                 .expect("asked for")
@@ -1103,17 +1177,17 @@ mod tests {
                 .collect()
         }
 
-        fn answer(&mut self, source: &str, found: Option<Found>, now: i64) {
+        pub fn answer(&mut self, source: &str, found: Option<Found>, now: i64) {
             let (source, id) = (self.source(source), self.radiohead().id);
             let tx = write(&mut self.conn).unwrap();
-            answer(&tx, &*source, id, found.as_ref(), now).unwrap();
+            answer(&tx, &self.sources, &*source, id, found.as_ref(), now).unwrap();
             tx.commit().unwrap();
         }
 
-        fn fail(&mut self, source: &str, worth_retrying: bool, now: i64) -> bool {
+        pub fn fail(&mut self, source: &str, worth_retrying: bool, now: i64) -> bool {
             let id = self.radiohead().id;
             let tx = write(&mut self.conn).unwrap();
-            let gave_up = failed(&tx, source, id, worth_retrying, now).unwrap();
+            let gave_up = failed(&tx, &self.sources, source, id, worth_retrying, now).unwrap();
             tx.commit().unwrap();
             gave_up
         }
@@ -1147,7 +1221,7 @@ mod tests {
     }
 
     /// Wikidata, with a revision of the test's choosing.
-    struct Wikidata(i64);
+    pub struct Wikidata(pub i64);
 
     impl Source for Wikidata {
         fn name(&self) -> &'static str {
@@ -1578,7 +1652,7 @@ mod tests {
         let [one, two] = ["one", "two"].map(|mbid| test.held(Kind::Artist, mbid, DAY));
         let source = test.source("listenbrainz");
         let tx = write(&mut test.conn).unwrap();
-        answer(&tx, &*source, one, None, NOW).unwrap();
+        answer(&tx, &test.sources, &*source, one, None, NOW).unwrap();
         tx.commit().unwrap();
         let left = still_unanswered(&test.conn, &*source, &[one, two, 99], NOW).unwrap();
         let left: Vec<i64> = left.into_iter().map(|(target, _)| target).collect();

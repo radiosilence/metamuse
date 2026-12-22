@@ -84,6 +84,46 @@ A MusicBrainz id is the surest way to ask. A name must match exactly, apart from
 
 Over GET, a complete answer carries an `ETag` and a `Cache-Control` that runs until the data in it expires, for a day at most. An incomplete one is `no-store`.
 
+## Keeping a copy
+
+A program that keeps its own copy of answers can ask which have changed, in place of asking about everything each time:
+
+```graphql
+{
+  changes(after: "9c1f0a7be2d54e66-5120-5120", first: 500) {
+    changed { kind mbid asked { name artist title releaseMbid } finished }
+    position
+    more
+  }
+}
+```
+
+1. Ask for `changes { position }`, without `after`. That lists nothing and gives the position to begin from.
+2. Ask about everything held, as [above](#asking).
+3. From then on, ask for the changes after the last position, until `more` is false, and ask again about those that are held.
+4. Ask again about these as well, which the list may never mention:
+
+| What | When | Why |
+|---|---|---|
+| Whatever is `PENDING` | After `retryAfterMs` | Past 5,000 new lookups in an hour, nothing is stored of what a caller asks |
+| Whatever is `PARTIAL` | Every day | A source that could not be reached may not be tried again until somebody asks |
+| A name or `releaseMbid` that is `NOT_FOUND` or `AMBIGUOUS` | Every two weeks | It is looked up again only when somebody asks, once that answer has expired |
+| Everything, in the way it was first asked about | Every month | What nobody has asked about for 90 days is no longer renewed, and is the first to make way |
+
+Ask with POST, or with `Cache-Control: no-cache`. Over GET a program's own HTTP cache may otherwise hand it the answer from before the change.
+
+What changes several times is listed once, at its latest. Two things are listed: an answer that now says something else, and one that is now finished where the list or a lookup last said that it was not. `finished: false` means that some source has yet to answer, so that the answer is still `PARTIAL` or `PENDING`. An answer that is renewed and says the same is not listed.
+
+- **A name** is listed by the words it was asked with, once it has been looked up, or when it is looked up again and means somebody else. Ask with it again even where it is unfinished, since the answer gives the id that later changes are listed under. Compare the words without regard to case or spacing. The album titles sent with an artist's name are not given, so ask again about each artist held under that name.
+- **An album sent with several identifiers** is asked about by the first of a well-formed `releaseGroupMbid`, a well-formed `releaseMbid`, and `artist` with `title`. The others are not looked at, and are not listed. An album asked for by its `releaseGroupMbid` is listed by that. One asked for by a `releaseMbid` or by words is listed by those once they have been looked up, and its later changes are listed under the `releaseGroupMbid` that the answer gave, so match both. An artist's `mbid` likewise goes before its `name`.
+- **An id that MusicBrainz merged into another** is listed whenever the other changes, as is the other.
+- **After an upgrade** nothing is listed at once. An improved source is asked again as things are looked up and while nobody asks, and only what it answers differently is listed. A lookup in the meantime is `PARTIAL`, and is listed when it is finished.
+- **Whatever was dropped** to make room is not listed.
+- **A position** stays good across restarts and upgrades. One that the database does not know, as after it was restored from a backup, is refused with the error code `POSITION_UNKNOWN`: begin again from step 1.
+- **Every caller sees what the others asked about,** the names and titles they sent included.
+
+The comparison is of what each source says, so an answer is now and then listed that reads the same: where the text that changed is one that a Wikipedia article stands in front of, or where two sources give the same thing. The reverse happens only with a release that puts answers together differently, or a source that is no longer asked, as when `DISCOGS_TOKEN` is taken away. Neither lists anything.
+
 ## Sources
 
 | Source | Gives |
@@ -130,6 +170,7 @@ src/model.rs     what a source can say, in one shape for all of them
 src/sources/     one file for each source
 src/net.rs       the HTTP client, which paces each host
 src/store.rs     SQLite: entities, facts, and the queue
+src/store/       what has changed since a position
 src/worker.rs    one task for each source, working through its queue
 src/idle.rs      what those tasks do when their queue is empty
 src/lookup.rs    answers from the store and queues what is missing
@@ -143,7 +184,7 @@ Adding a source is a file implementing `Source`, a line in `registry()` in `src/
 
 ## Security
 
-Anybody who can reach `BIND_ADDR` can use it, and `PUBLIC_BIND_ADDR` needs the key. Either way everything a caller drives is bounded: 100 refs, depth and complexity for each query, 5,000 new or refreshed lookups an hour for each caller, 128 requests in flight, and the number of artists and albums kept. The hosts it asks are those listed in `src/net.rs`, archive.org where the Cover Art Archive redirects to it, and artists' own names under bandcamp.com, which come from MusicBrainz's links; nothing a caller sends chooses one.
+Anybody who can reach `BIND_ADDR` can use it, and `PUBLIC_BIND_ADDR` needs the key. Those who can are taken to trust each other: `changes` lists to every one of them what the others asked about, in their words. Either way everything a caller drives is bounded: 100 refs, depth and complexity for each query, 5,000 new or refreshed lookups an hour for each caller, 128 requests in flight, and the number of artists and albums kept. The hosts it asks are those listed in `src/net.rs`, archive.org where the Cover Art Archive redirects to it, and artists' own names under bandcamp.com, which come from MusicBrainz's links; nothing a caller sends chooses one.
 
 ## Licence
 

@@ -1,11 +1,11 @@
-//! The GraphQL schema: two queries, for many artists or many albums at once.
+//! The GraphQL schema: many artists or many albums at once, and what has changed.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_graphql::{
-    Context, EmptyMutation, EmptySubscription, ID, InputObject, Object, Request, Result, Schema,
-    SimpleObject,
+    Context, EmptyMutation, EmptySubscription, Error, ErrorExtensions, ID, InputObject, Object,
+    Request, Result, Schema, SimpleObject,
 };
 use parking_lot::Mutex;
 
@@ -14,6 +14,7 @@ use crate::model::{
     Candidate, Controversy, Credited, Image, Kind, Link, Motion, Query as Words, Review, Similar,
     Text, mbid,
 };
+use crate::store::changes::{Change, Changed};
 
 pub type MusicSchema = Schema<Query, EmptyMutation, EmptySubscription>;
 
@@ -28,6 +29,8 @@ const MAX_NAME: usize = 500;
 /// Albums used to tell who an artist's name means. Each may be another search,
 /// at a source that allows one a second.
 const MAX_ALBUMS: usize = 3;
+/// The most changes in one answer.
+const MAX_CHANGES: i32 = 1000;
 /// Introspection by the usual tools nests 13 deep; a lookup nests 5.
 const MAX_DEPTH: usize = 15;
 /// Each ref costs one, and each field one, so this is several full queries.
@@ -190,6 +193,81 @@ impl From<Known> for Album {
     }
 }
 
+#[derive(SimpleObject)]
+struct Changes {
+    /// Oldest first. Something that changed several times is here once, at its
+    /// latest.
+    changed: Vec<ChangedAnswer>,
+    /// What to pass as `after` next time. Its form means nothing.
+    position: String,
+    /// Whether there are more already.
+    more: bool,
+}
+
+/// An artist or album that is now answered differently, by the id or by the
+/// words it is asked for with.
+#[derive(SimpleObject)]
+struct ChangedAnswer {
+    kind: Kind,
+    /// The id it was asked for by. `null` where `asked` is given.
+    mbid: Option<ID>,
+    /// Words that have now been looked up, or that turned out to mean something
+    /// else. Ask with them again whatever `finished` says: that gives the id
+    /// under which later changes are listed.
+    asked: Option<Asked>,
+    /// Whether every source has answered. If not, it is mostly listed again once
+    /// they have, but ask about it every day until then.
+    finished: bool,
+}
+
+/// The words of a ref, as somebody first wrote them: compare them without regard
+/// to case or spacing.
+#[derive(SimpleObject, Default)]
+struct Asked {
+    /// Of an artist. The albums sent with it are not given, so ask again about
+    /// every artist of that name.
+    name: Option<String>,
+    /// Of an album, with its `title`.
+    artist: Option<String>,
+    title: Option<String>,
+    release_mbid: Option<ID>,
+}
+
+impl From<Change> for ChangedAnswer {
+    fn from(change: Change) -> Self {
+        let (kind, mbid, asked) = match change.of {
+            Changed::Entity { kind, mbid } => (kind, Some(mbid.into()), None),
+            Changed::Words(words) => (words.kind(), None, Some(words.into())),
+        };
+        Self {
+            kind,
+            mbid,
+            asked,
+            finished: change.finished,
+        }
+    }
+}
+
+impl From<Words> for Asked {
+    fn from(words: Words) -> Self {
+        match words {
+            Words::Artist { name, .. } => Self {
+                name: Some(name),
+                ..Self::default()
+            },
+            Words::Album { artist, title } => Self {
+                artist: Some(artist),
+                title: Some(title),
+                ..Self::default()
+            },
+            Words::Release { mbid } => Self {
+                release_mbid: Some(mbid.into()),
+                ..Self::default()
+            },
+        }
+    }
+}
+
 pub struct Query;
 
 /// Music metadata from many sources, answered from one cache.
@@ -275,6 +353,46 @@ impl Query {
             })
             .collect())
     }
+
+    /// What has changed since `after`, for a program that keeps its own copy of
+    /// answers and wants to know what to ask about again. Without `after` it
+    /// gives only the position to begin from: take that, ask about everything
+    /// you hold, then come back with it. A position is good for as long as the
+    /// database. One it does not know, as after it was restored from a backup, is
+    /// refused with the code `POSITION_UNKNOWN`: begin again. `first` is at most
+    /// 1000. Some things it may never mention: the README says under Keeping a
+    /// copy what else to ask about, and how often.
+    #[graphql(complexity = "usize::try_from(first).unwrap_or(0) / 10 + child_complexity")]
+    async fn changes(
+        &self,
+        ctx: &Context<'_>,
+        after: Option<String>,
+        #[graphql(default = 100)] first: i32,
+    ) -> Result<Changes> {
+        // Asked for again, it has to reach us.
+        ctx.data::<Freshness>()?.note(None);
+        let unknown = || {
+            Error::new("this position is not one of this database's; begin again without one")
+                .extend_with(|_, e| e.set("code", "POSITION_UNKNOWN"))
+        };
+        let after = after.map(|after| after.parse().map_err(|()| unknown()));
+        let limit = usize::try_from(first.clamp(1, MAX_CHANGES))?;
+        let service = ctx.data::<Arc<Service>>()?;
+        let page = service.changes(after.transpose()?, limit).await;
+        let page = page
+            .map_err(|e| failed("listing changes", &e))?
+            .ok_or_else(unknown)?;
+        Ok(Changes {
+            changed: page.changes.into_iter().map(Into::into).collect(),
+            position: page.position.to_string(),
+            more: page.more,
+        })
+    }
+}
+
+fn failed(what: &'static str, e: &anyhow::Error) -> Error {
+    tracing::error!(error = format!("{e:#}"), "{what} failed");
+    Error::new(format!("{what} failed; try again"))
 }
 
 fn valid(id: Option<ID>) -> Option<String> {
@@ -311,10 +429,7 @@ async fn lookup(
         }
         service.lookup(asks, caller, wait).await
     };
-    let answers = answers.await.map_err(|e| {
-        tracing::error!(error = format!("{e:#}"), "lookup failed");
-        async_graphql::Error::new("the lookup failed; try again")
-    })?;
+    let answers = answers.await.map_err(|e| failed("the lookup", &e))?;
     let freshness = ctx.data::<Freshness>()?;
     if refresh {
         // Asked for again, it has to reach us.

@@ -145,7 +145,9 @@ pub async fn store(
             for (target, found) in targets.iter().zip(&answers) {
                 match found.as_ref().and_then(|f| f.merged_into.as_deref()) {
                     Some(id) => store::merged(&tx, *target, id, &sources, limits, at)?,
-                    None => store::answer(&tx, &*source, *target, found.as_ref(), at)?,
+                    None => {
+                        store::answer(&tx, &sources, &*source, *target, found.as_ref(), at)?;
+                    }
                 }
             }
             tx.commit()
@@ -227,14 +229,14 @@ pub async fn failed(
     targets: Vec<i64>,
     error: &FetchError,
 ) -> anyhow::Result<bool> {
-    let (transient, at) = (error.is_transient(), now());
+    let (sources, transient, at) = (service.sources.clone(), error.is_transient(), now());
     let gave_up = service
         .db
         .run(move |c| {
             let tx = store::write(c)?;
             let mut gave_up = Vec::new();
             for target in targets {
-                if store::failed(&tx, source, target, transient, at)? {
+                if store::failed(&tx, &sources, source, target, transient, at)? {
                     gave_up.push(store::asked_for(&tx, source, target)?);
                 }
             }

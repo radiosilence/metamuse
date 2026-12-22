@@ -1,0 +1,1 @@
+- **What has changed since a position.** `changes(after:)` lists the artists, albums and names that are now answered differently or have been finished, so that a program with its own copy of answers need not ask about everything each time. The README says what it still has to ask about, and how often.
