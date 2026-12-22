@@ -31,7 +31,7 @@ mise run check   # format, clippy, tests, actionlint, changelog, the Pulumi pack
 
 ## Rules
 
-- **Every outgoing request goes through `net::Net`,** which paces each host and refuses one without an entry in `POLICIES`. Redirects are followed only to those hosts, archive.org and artists' pages at bandcamp.com. No source sleeps, retries or counts for itself.
+- **Every outgoing request goes through `net::Net`,** which paces each host and refuses one without an entry in `POLICIES`. Redirects are followed only to those hosts, archive.org, artists' pages at bandcamp.com and Drowned in Sound's archive. A publication's pages are read only as its `robots.txt` allows (`sources::previews`). No source sleeps, retries or counts for itself.
 - **A lookup never waits for a source unless the caller passed `waitMs`.** It reads the store, queues what is missing, and answers.
 - **A job leaves its queue only when its answer, or the decision to give up on it, is stored,** in the same transaction. There is no in-progress state to recover after a crash. What the resolver was told by the searches of an unfinished name is kept in memory alone. This relies on one worker for each source, so one process for each database.
 - **Idle work is never queued and never delays anybody.** `src/idle.rs` reads what to do next from the store and asks through `Net::idle`, whose requests give way to a caller's. It leaves `asked_at` as it is, stores no refusal, and never makes a full table drop anything.

@@ -54,6 +54,9 @@ pub struct Found {
     pub motion: Vec<Motion>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub reviews: Vec<Review>,
+    /// For reviews that other sources found.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub excerpts: Vec<Excerpt>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub similar: Vec<Similar>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -203,6 +206,13 @@ pub struct Review {
     /// The whole review, only where its licence allows it.
     pub text: Option<String>,
     pub licence: Option<String>,
+}
+
+/// What the review at an address says, in a few words of its own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Excerpt {
+    pub url: String,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, SimpleObject)]

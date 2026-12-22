@@ -96,6 +96,12 @@ const POLICIES: &[Policy] = &[
     policy("api.discogs.com", 2100),
     // Names no limit. Each artist's pages are at a name of their own before it.
     policy("bandcamp.com", 1000),
+    // Publications, whose pages are for people: one now and then.
+    policy("pitchfork.com", 3000),
+    policy("www.theguardian.com", 3000),
+    policy("www.nme.com", 3000),
+    policy("www.slantmagazine.com", 3000),
+    policy("drownedinsound.com", 3000),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -325,6 +331,14 @@ impl Net {
         Ok(body.map(|body| String::from_utf8_lossy(&body).into_owned()))
     }
 
+    /// Reads the page at `https://<host><path>`.
+    pub async fn site(&self, host: &str, path: &str) -> Result<Option<String>, FetchError> {
+        let body = self
+            .body(host, self.http.get(self.address(host, path)))
+            .await?;
+        Ok(body.map(|body| String::from_utf8_lossy(&body).into_owned()))
+    }
+
     /// As [`Net::get`], with the parameters in the body, for lists of ids too
     /// long for an address.
     pub async fn post<T: DeserializeOwned>(
@@ -493,12 +507,14 @@ pub fn interval(host: &str) -> Duration {
 }
 
 /// Whether a redirect to `host` is followed. The Cover Art Archive keeps its
-/// covers at archive.org, on whichever of its machines has them.
+/// covers at archive.org, on whichever of its machines has them, and Drowned in
+/// Sound its reviews at another name.
 fn followed(host: &str) -> bool {
     POLICIES.iter().any(|p| p.host == host)
         || host == "archive.org"
         || host.ends_with(".archive.org")
         || host.ends_with(".bandcamp.com")
+        || host == "www.drownedinsound.org"
 }
 
 fn client(https_only: bool) -> reqwest::Result<reqwest::Client> {

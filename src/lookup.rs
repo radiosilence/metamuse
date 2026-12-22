@@ -521,6 +521,7 @@ impl Service {
             }
             all.motion.extend(found.motion);
             all.reviews.extend(found.reviews);
+            all.excerpts.extend(found.excerpts);
             all.controversies.extend(found.controversies);
             all.links.extend(found.links);
             for artist in found.similar {
@@ -533,6 +534,11 @@ impl Service {
                 if !all.similar.iter().any(known) {
                     all.similar.push(artist);
                 }
+            }
+        }
+        for excerpt in all.excerpts.drain(..) {
+            for review in all.reviews.iter_mut().filter(|r| r.url == excerpt.url) {
+                review.excerpt.get_or_insert_with(|| excerpt.text.clone());
             }
         }
         // The others stand in for an article.
