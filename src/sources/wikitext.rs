@@ -359,7 +359,7 @@ pub fn templates(source: &str) -> impl Iterator<Item = Template> {
         let inner = &source[at + 2..];
         // A name is short; most templates are passed over without being read.
         let name = inner.split(['|', '}', '\n', '{']).next()?.trim();
-        let body = &inner[..closing(inner)?];
+        let body = &inner[..closing(inner, BRACES)?];
         let mut fields = Vec::new();
         let mut position = 0;
         for part in split(body).into_iter().skip(1) {
@@ -380,24 +380,27 @@ pub fn templates(source: &str) -> impl Iterator<Item = Template> {
     })
 }
 
-/// Where the braces opened just before `inner` close.
-pub fn closing(inner: &str) -> Option<usize> {
+/// The marks around a template, and those around a link.
+pub const BRACES: [&str; 2] = ["{{", "}}"];
+pub const BRACKETS: [&str; 2] = ["[[", "]]"];
+
+/// Where the marks opened just before `inner` close.
+pub fn closing(inner: &str, [open, close]: [&str; 2]) -> Option<usize> {
     let bytes = inner.as_bytes();
     let (mut depth, mut i) = (1, 0);
     while i + 1 < bytes.len() {
-        match &bytes[i..i + 2] {
-            b"{{" => {
-                depth += 1;
-                i += 2;
+        let mark = &bytes[i..i + 2];
+        if mark == open.as_bytes() {
+            depth += 1;
+            i += 2;
+        } else if mark == close.as_bytes() {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
             }
-            b"}}" => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-                i += 2;
-            }
-            _ => i += 1,
+            i += 2;
+        } else {
+            i += 1;
         }
     }
     None
@@ -491,7 +494,7 @@ fn text(markup: &str) -> String {
     while let Some(at) = rest.find("{{") {
         out.push_str(&rest[..at]);
         let inner = &rest[at + 2..];
-        rest = closing(inner).map_or("", |end| &inner[end + 2..]);
+        rest = closing(inner, BRACES).map_or("", |end| &inner[end + 2..]);
     }
     out.push_str(rest);
 

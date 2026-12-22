@@ -19,7 +19,7 @@ use super::{bare, excerpt, holds, plain, words};
 use crate::model::Review;
 
 /// Fewer words than this say too little by themselves.
-const MIN_WORDS: usize = 4;
+const MIN_WORDS: usize = 5;
 /// A longer quotation is cut, in characters.
 const EXCERPT: usize = 280;
 /// How the words begin that name a section in which critics give their opinion
@@ -38,6 +38,23 @@ const RECEPTION: [&str; 8] = [
 const ASIDES: [&str; 4] = ["clear", "efn", "refn", "rp"];
 /// Citations by author and year.
 pub const SHORT: [&str; 4] = ["harv", "harvnb", "sfn", "sfnp"];
+
+/// Words that turn a quotation after them into what the critic did not find:
+/// "instead of", "without", "in its eschewing of".
+const DENIALS: [&str; 12] = [
+    "absence",
+    "eschewing",
+    "hardly",
+    "instead",
+    "mistake",
+    "neither",
+    "never",
+    "no",
+    "nor",
+    "not",
+    "unlike",
+    "without",
+];
 
 /// What identifies the thing cited. Two citations with one of these in common
 /// are of the same thing.
@@ -85,78 +102,68 @@ fn paragraph(reviews: &mut [(Review, Keys)], text: &str, cited: &[Keys]) {
             .cloned()
             .collect();
         let said = outside(text, &sentence, &within);
-        let named: Vec<usize> = (0..reviews.len())
-            .filter(|i| names(&said, &reviews[*i].0.publication))
+        let mut named: Vec<_> = reviews
+            .iter_mut()
+            .filter(|(review, _)| names(&said, &review.publication))
             .collect();
-        let Some(first) = named.first() else { continue };
-        let publication = reviews[*first].0.publication.clone();
-        for q in &within {
-            let quote = &text[q.clone()];
-            let n = quote.split_whitespace().count();
-            if n < 4 {
+        // Which of two said it cannot be told, but one can have two reviews.
+        let publications: HashSet<_> = named.iter().map(|(r, _)| r.publication.clone()).collect();
+        if publications.len() > 1 {
+            continue;
+        }
+        for (review, keys) in &mut named {
+            let critic = review.author.as_deref().and_then(surname);
+            if review.excerpt.is_some() || critic.is_some_and(|name| !holds(&said, name)) {
                 continue;
             }
-            let after = citations_after(text, q, &sentence);
-            let keys: Vec<&Keys> = after
+            review.excerpt = within
                 .iter()
-                .filter_map(|c| cited.get((*c as u32 - FIRST) as usize))
-                .collect();
-            let mut why = Vec::new();
-            if named
-                .iter()
-                .any(|i| reviews[*i].0.publication != publication)
-            {
-                why.push("TWO".to_string());
-            }
-            let hit: Vec<usize> = named
-                .iter()
-                .copied()
-                .filter(|i| keys.iter().any(|k| !k.is_disjoint(&reviews[*i].1)))
-                .collect();
-            if hit.is_empty() {
-                why.push(
-                    if keys.is_empty() {
-                        "NOCITE"
-                    } else {
-                        "OTHERCITE"
-                    }
-                    .to_string(),
-                );
-            }
-            for i in if hit.is_empty() { &named } else { &hit } {
-                match reviews[*i].0.author.as_deref().and_then(surname) {
-                    Some(s) if !holds(&said, s) => why.push(format!("NOTBY {s}")),
-                    None => why.push("anon".into()),
-                    Some(s) => why.push(format!("by {s}")),
-                }
-            }
-            if title(quote) {
-                why.push("TITLE".into());
-            }
-            println!(
-                "[{publication}] {n}w {why:?}\n      {}",
-                text[sentence.clone()].replace(is_cited, "°")
-            );
-            println!("      >> {quote}");
+                .filter(|q| cites(&text[q.end..], keys, cited))
+                .filter(|q| opinion(&text[sentence.start..q.start], &text[(*q).clone()]))
+                .map(|q| text[q.clone()].trim_end_matches([' ', ',', ';', ':']))
+                .max_by_key(|quotation| quotation.len())
+                .map(|quotation| excerpt(quotation, EXCERPT));
         }
     }
 }
 
-/// The citations straight after a quotation, or failing any the ones next
-/// before it, in its sentence.
-fn citations_after(text: &str, q: &Range<usize>, sentence: &Range<usize>) -> Vec<char> {
-    let group = |text: &str| -> Vec<char> {
-        text.chars()
-            .skip_while(|c| !is_cited(*c))
-            .take_while(|c| is_cited(*c))
-            .collect()
-    };
-    let after = group(&text[q.end..sentence.end]);
-    if after.is_empty() {
-        let before: String = text[sentence.start..q.start].chars().rev().collect();
-        return group(&before);
-    }
-    after
+/// Whether the first citations after a quotation, which may come sentences
+/// later, are of what `keys` identify. One that is doubted cites nothing.
+fn cites(after: &str, keys: &Keys, cited: &[Keys]) -> bool {
+    let marks: Vec<char> = after
+        .chars()
+        .skip_while(|c| !is_cited(*c) && *c != UNREADABLE)
+        .take_while(|c| is_cited(*c) || *c == UNREADABLE)
+        .collect();
+    !marks.contains(&UNREADABLE)
+        && marks
+            .iter()
+            .filter_map(|mark| cited.get((*mark as u32 - FIRST) as usize))
+            .any(|k| !k.is_disjoint(keys))
+}
+
+/// Whether a quotation is what the critic thinks of the record, given what is
+/// `before` it in the sentence.
+fn opinion(before: &str, quotation: &str) -> bool {
+    let counted = quotation
+        .split_whitespace()
+        .filter(|word| word.contains(char::is_alphanumeric));
+    let clause = before
+        .trim_end_matches(['"', ' '])
+        .rsplit([',', ';', ':', '—', '–', '"'])
+        .next()
+        .unwrap_or_default();
+    let denied = words(&clause.to_lowercase()).any(|word| {
+        DENIALS.contains(&word) || word.starts_with("lack") || word.starts_with("avoid")
+    }) || clause.contains("n't")
+        || clause.contains("n’t");
+    // After the title of a song, it may be of that and not of the record.
+    let of_song = before.split('"').skip(1).step_by(2).any(title);
+    counted.count() >= MIN_WORDS
+        && !quotation.contains(UNREADABLE)
+        && !title(quotation)
+        && !denied
+        && !of_song
 }
 
 /// Where the words inside each pair of quotation marks are, or nothing if the
@@ -260,12 +267,15 @@ fn surname(author: &str) -> Option<&str> {
         .rfind(|word| !["Jr", "Jr.", "Sr", "Sr.", "II", "III"].contains(word))
 }
 
-/// Whether most of the words that carry meaning have a capital, as in a title.
+/// Whether a quotation is the title of a song, a record or a list: most of the
+/// words that carry meaning have a capital, and none of the long ones lacks it.
 fn title(quotation: &str) -> bool {
-    let (capitals, others): (Vec<_>, Vec<_>) = words(quotation)
-        .filter(|word| word.chars().count() > 3)
-        .partition(|word| word.starts_with(char::is_uppercase));
-    capitals.len() >= others.len()
+    let long = |word: &str| word.chars().count();
+    let small = |word: &&str| word.starts_with(char::is_lowercase);
+    let (others, capitals): (Vec<_>, Vec<_>) = words(quotation)
+        .filter(|word| long(word) > 3)
+        .partition(small);
+    capitals.len() >= others.len() && others.iter().all(|word| long(word) < 5)
 }
 
 /// The text of an article with each citation as one character, and what each
@@ -306,7 +316,7 @@ fn shown(markup: &str, cited: &mut Vec<Keys>) -> String {
     while let Some(at) = rest.find("{{") {
         out.push_str(&rest[..at]);
         let inner = &rest[at + 2..];
-        let Some(end) = wikitext::closing(inner) else {
+        let Some(end) = wikitext::closing(inner, wikitext::BRACES) else {
             out.push(UNREADABLE);
             return out;
         };
@@ -351,23 +361,16 @@ fn linked(markup: &str) -> String {
     while let Some(at) = rest.find("[[") {
         out.push_str(&rest[..at]);
         let inner = &rest[at + 2..];
-        let mut depth = 1;
-        let end = inner.match_indices(['[', ']']).find_map(|(i, mark)| {
-            let twice = inner[i..].starts_with(&mark.repeat(2));
-            let _ = twice;
-            depth += if mark == "[" { 1 } else { -1 };
-            (depth == -1).then_some(i)
-        });
-        let Some(end) = end else {
+        let Some(end) = wikitext::closing(inner, wikitext::BRACKETS) else {
             out.push(UNREADABLE);
             return out;
         };
-        let link = &inner[..end - 1];
+        let link = &inner[..end];
         let target = link.trim_start_matches(':').to_lowercase();
         if !target.starts_with("file:") && !target.starts_with("image:") {
             out.push_str(link.rsplit('|').next().unwrap_or(link));
         }
-        rest = &inner[end + 1..];
+        rest = &inner[end + 2..];
     }
     out.push_str(rest);
     out
@@ -382,8 +385,14 @@ mod tests {
             let all: std::collections::BTreeMap<String, String> =
                 serde_json::from_str(&std::fs::read_to_string(path).expect("file")).expect("json");
             for (title, source) in all {
-                println!("===== {title}");
-                super::wikitext::reviews(&source, "https://en.wikipedia.org/wiki/X");
+                let reviews = super::wikitext::reviews(&source, "https://en.wikipedia.org/wiki/X");
+                let with = reviews.iter().filter(|r| r.excerpt.is_some()).count();
+                println!("===== {title} {with}/{}", reviews.len());
+                for r in reviews {
+                    if let Some(e) = r.excerpt {
+                        println!("{} | {:?} | {e}", r.publication, r.author);
+                    }
+                }
             }
         }
     }
