@@ -1043,12 +1043,12 @@ mod tests {
         test.ask(Kind::Artist, RADIOHEAD, INTERACTIVE, LIMITS, 0);
         assert!(test.fail("wikidata", false, 0));
         test.answer("wikipedia", None, 1);
-        test.answer("theaudiodb", None, 1);
+        test.answer("listenbrainz", None, 1);
         let entity = test.radiohead();
         let fact = |name: &str| entity.facts.iter().find(|f| f.source == name).unwrap();
         assert_eq!(fact("wikipedia").outcome, Outcome::Failed);
         assert_eq!(fact("wikipedia").expires_at, fact("wikidata").expires_at);
-        assert_eq!(fact("theaudiodb").outcome, Outcome::Missing);
+        assert_eq!(fact("listenbrainz").outcome, Outcome::Missing);
     }
 
     #[test]
