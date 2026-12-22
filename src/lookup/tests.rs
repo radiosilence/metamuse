@@ -342,7 +342,8 @@ async fn a_refresh_replaces_an_answer_but_not_one_just_given() {
     assert_eq!(first.status, LookupStatus::Ready);
     let path = format!("musicbrainz.org/ws/2/artist/{RADIOHEAD}");
     test.sources.on(&path, json!({"name": "On a Friday"}));
-    let refresh = || test.service.refresh(&[radiohead()], Caller::local());
+    let asks = [radiohead()];
+    let refresh = || test.service.refresh(&asks, Caller::local());
 
     refresh().await.unwrap();
     let soon = test.one(radiohead(), LONG).await;
