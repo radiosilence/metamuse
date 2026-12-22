@@ -392,6 +392,39 @@ async fn a_source_never_asked_leaves_an_answer_incomplete() {
 }
 
 #[tokio::test]
+async fn what_could_not_be_asked_is_waited_for_once_it_may_be_again() {
+    let test = Test::stocked().await;
+    let path = format!("coverartarchive.org/release-group/{OK_COMPUTER}");
+    test.sources
+        .fails(&path, StatusCode::BAD_REQUEST, json!({}));
+    let album = || Ask::Entity {
+        kind: Kind::Album,
+        mbid: OK_COMPUTER.into(),
+    };
+    let without = test.one(album(), LONG).await;
+    assert_eq!(without.status, LookupStatus::Ready);
+    assert!(without.found.expect("named").all.images.is_empty());
+
+    test.sources.on(
+        &path,
+        json!({"images": [{"image": "https://x/1.png", "front": true, "approved": true}]}),
+    );
+    let expire = |c: &mut rusqlite::Connection| {
+        c.execute(
+            "UPDATE facts SET expires_at = 1 WHERE outcome = 'failed'",
+            [],
+        )
+    };
+    assert_eq!(test.service.db.run(expire).await.unwrap(), 1);
+    let meanwhile = test.one(album(), Duration::ZERO).await;
+    assert_eq!(meanwhile.status, LookupStatus::Partial);
+    assert_eq!(meanwhile.found.expect("still served").name, "OK Computer");
+    let with = test.one(album(), LONG).await;
+    assert_eq!(with.status, LookupStatus::Ready);
+    assert_eq!(with.found.expect("ready").all.images.len(), 1);
+}
+
+#[tokio::test]
 async fn a_name_whose_search_failed_is_waited_for_when_tried_again() {
     let test = Test::stocked().await;
     let path = "musicbrainz.org/ws/2/artist";

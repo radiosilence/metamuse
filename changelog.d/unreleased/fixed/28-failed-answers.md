@@ -1,0 +1,1 @@
+- **Sources that failed earlier.** A lookup of something a source could not answer about some hours ago is `PARTIAL` while the source is asked again, where it was `READY` without that source's part.

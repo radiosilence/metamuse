@@ -143,6 +143,48 @@ async fn a_refusal_that_nobody_asked_for_is_not_an_answer() {
 }
 
 #[tokio::test]
+async fn a_source_that_rejects_everything_is_left_alone_and_one_bad_answer_is_not_everything() {
+    let mut test = Test::new().await;
+    // Deezer has a page for every other artist, and nothing to be asked for the
+    // rest.
+    for n in 0..6 {
+        let page = format!("https://www.deezer.com/artist/{n}");
+        let links = json!([{"type": "free streaming", "url": {"resource": page}}]);
+        test.sources.on(
+            &format!("musicbrainz.org/ws/2/artist/artist-{n}"),
+            json!({"name": n.to_string(), "relations": if n % 2 == 0 { links } else { json!([]) }}),
+        );
+        let path = format!("api.deezer.com/artist/{n}");
+        test.sources.fails(&path, StatusCode::FORBIDDEN, json!({}));
+    }
+    // TheAudioDB cannot be read about one of them, and has never heard of the rest.
+    test.sources.on(
+        "www.theaudiodb.com/api/v1/json/123/artist-mb.php?i=artist-3",
+        json!("gibberish"),
+    );
+    let at = now();
+    let add = move |c: &mut rusqlite::Connection| {
+        for n in 0..6 {
+            c.execute(
+                "INSERT INTO entities (kind, mbid, asked_at) VALUES ('artist', ?1, ?2)",
+                rusqlite::params![format!("artist-{n}"), at - n],
+            )?;
+        }
+        Ok(())
+    };
+    test.service.db.run(add).await.unwrap();
+    test.restart().await;
+    let audio = "SELECT count(*) FROM facts WHERE source = 'theaudiodb'";
+    until(&test, audio, 6).await;
+    let musicbrainz = "SELECT count(*) FROM facts WHERE source = 'musicbrainz'";
+    until(&test, musicbrainz, 6).await;
+    let deezer = "SELECT count(*) FROM facts WHERE source = 'deezer' AND outcome = 'failed'";
+    until(&test, deezer, 2).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(test.sources.asked("api.deezer.com"), 2);
+}
+
+#[tokio::test]
 async fn nothing_is_asked_of_anybody_where_it_is_switched_off() {
     let test = Test::stocked().await;
     test.one(radiohead(), LONG).await;

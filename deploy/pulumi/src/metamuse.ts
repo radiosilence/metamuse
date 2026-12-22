@@ -170,6 +170,13 @@ export function createMetamuse(
                     : [{ name: "IDLE_PERCENT", value: String(opts.idlePercent) }]),
                 ],
                 readinessProbe: { httpGet: { path: "/healthz", port: "http" }, periodSeconds: 10 },
+                // The first start of a new version may read the whole database.
+                // The liveness probe waits for this one, for up to ten minutes.
+                startupProbe: {
+                  httpGet: { path: "/healthz", port: "http" },
+                  periodSeconds: 5,
+                  failureThreshold: 120,
+                },
                 livenessProbe: {
                   httpGet: { path: "/healthz", port: "http" },
                   initialDelaySeconds: 5,

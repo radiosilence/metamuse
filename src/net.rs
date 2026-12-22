@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -51,6 +52,13 @@ pub const QUIET: Duration = if cfg!(test) {
 /// that everybody shares, so much longer would leave next to nothing done.
 const IDLE_PAUSE: Duration = Duration::from_secs(60);
 const MAX_IDLE_PAUSE: Duration = Duration::from_secs(60 * 60);
+
+/// For how long idle work stops after so many refusals in a row.
+pub fn idle_pause(refusals: u32) -> Duration {
+    IDLE_PAUSE
+        .saturating_mul(1 << (refusals.clamp(1, 16) - 1))
+        .min(MAX_IDLE_PAUSE)
+}
 
 pub struct Policy {
     pub host: &'static str,
@@ -156,8 +164,8 @@ struct Clock {
     before: Refusals,
 }
 
-/// In a row. Those of idle work are apart, so that they do not lengthen the
-/// pause that somebody waits through.
+/// In a row. Those of idle work are apart, since somebody waits through the
+/// pause that the others make.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 struct Refusals {
     asked: u32,
@@ -201,19 +209,19 @@ impl Clock {
 
     fn refused(&mut self, now: Instant, pace: Pace, retry_after: Option<Duration>, idle: bool) {
         let Refusals { asked, idle: idly } = &mut self.refusals;
-        let count = if idle { idly } else { asked };
-        *count = count.saturating_add(1);
-        let backoff = pace
-            .interval
-            .max(Duration::from_millis(500))
-            .saturating_mul(1 << self.refusals.asked.clamp(1, 16))
-            .min(MAX_BACKOFF);
+        let backoff = if idle {
+            *idly = idly.saturating_add(1);
+            pace.interval
+        } else {
+            *asked = asked.saturating_add(1);
+            pace.interval
+                .max(Duration::from_millis(500))
+                .saturating_mul(1 << (*asked).min(16))
+                .min(MAX_BACKOFF)
+        };
         let pause = retry_after.map_or(backoff, |asked| asked.max(pace.interval).min(MAX_PAUSE));
         self.next = self.next.max(now + pause);
-        let idle_pause = IDLE_PAUSE
-            .saturating_mul(1 << (self.refusals.idle.clamp(1, 16) - 1))
-            .min(MAX_IDLE_PAUSE);
-        self.next_idle = self.next_idle.max(now + idle_pause);
+        self.next_idle = self.next_idle.max(now + idle_pause(self.refusals.idle));
     }
 }
 
@@ -225,8 +233,14 @@ pub struct Net {
     stand_in: Option<String>,
     /// Of each host's pace, what idle requests may use.
     idle_percent: u32,
-    /// Nobody is waiting for what this one asks.
-    idle: bool,
+    /// Set where nobody is waiting for what this one asks.
+    idle: Option<Arc<Idle>>,
+}
+
+struct Idle {
+    host: &'static str,
+    /// Requests to it that were answered.
+    answered: AtomicUsize,
 }
 
 impl Net {
@@ -238,7 +252,7 @@ impl Net {
             hosts: hosts(idle_percent, |p| p.interval),
             stand_in: None,
             idle_percent,
-            idle: false,
+            idle: None,
         })
     }
 
@@ -249,17 +263,26 @@ impl Net {
             hosts: hosts(idle_percent, |_| Duration::ZERO),
             stand_in: Some(base),
             idle_percent,
-            idle: false,
+            idle: None,
         }
     }
 
-    /// The same hosts, for requests that nobody is waiting for. `None` where
-    /// there are to be none.
-    pub fn idle(&self) -> Option<Self> {
+    /// The same hosts, for requests that nobody is waiting for by a source at
+    /// `host`. `None` where there are to be none.
+    pub fn idle(&self, host: &'static str) -> Option<Self> {
         (self.idle_percent > 0).then(|| Self {
-            idle: true,
+            idle: Some(Arc::new(Idle {
+                host,
+                answered: AtomicUsize::new(0),
+            })),
             ..self.clone()
         })
+    }
+
+    /// How many idle requests the source's own host has answered.
+    pub fn answered(&self) -> usize {
+        let idle = self.idle.as_ref();
+        idle.map_or(0, |idle| idle.answered.load(Ordering::Relaxed))
     }
 
     /// Waits until `host` has a request to spare.
@@ -346,18 +369,22 @@ impl Net {
             host: name.to_string(),
             reason: "not a host this service contacts".to_string(),
         })?;
-        if !self.idle {
+        let Some(idle) = &self.idle else {
             let _called = host.called();
             return self.send(name, host, request).await;
-        }
+        };
         let mut callers = host.callers.subscribe();
-        tokio::select! {
+        let body = tokio::select! {
             biased;
             _ = callers.wait_for(|callers| *callers > 0) => Err(FetchError::GaveWay {
                 host: name.to_string(),
             }),
             body = self.send(name, host, request) => body,
+        };
+        if body.is_ok() && name == idle.host {
+            idle.answered.fetch_add(1, Ordering::Relaxed);
         }
+        body
     }
 
     async fn send(
@@ -372,7 +399,10 @@ impl Net {
             .await
             .expect("the semaphore is never closed");
         loop {
-            let slot = host.clock.lock().take(Instant::now(), host.pace, self.idle);
+            let slot = host
+                .clock
+                .lock()
+                .take(Instant::now(), host.pace, self.idle.is_some());
             match slot {
                 Ok(()) => break,
                 Err(at) => tokio::time::sleep_until(at).await,
@@ -381,7 +411,7 @@ impl Net {
         let unavailable = |reason: String, retry_after: Option<Duration>| {
             host.clock
                 .lock()
-                .refused(Instant::now(), host.pace, retry_after, self.idle);
+                .refused(Instant::now(), host.pace, retry_after, self.idle.is_some());
             FetchError::Unavailable {
                 host: name.to_string(),
                 reason,
@@ -445,7 +475,7 @@ impl Net {
         if let Some(h) = self.hosts.get(host) {
             h.clock
                 .lock()
-                .refused_after_all(Instant::now(), h.pace, self.idle);
+                .refused_after_all(Instant::now(), h.pace, self.idle.is_some());
         }
         FetchError::Unavailable {
             host: host.to_string(),
@@ -576,10 +606,15 @@ mod tests {
     fn refusals_of_idle_work_pause_it_for_longer_and_nobody_else() {
         let now = Instant::now();
         let mut clock = Clock::new(now, PACE);
+        for _ in 0..12 {
+            clock.refused(now, PACE, None, false);
+        }
+        // Long after, with the host still down.
+        let now = now + 2 * MAX_BACKOFF;
         for times in [1, 2, 4, 8] {
             clock.refused(now, PACE, None, true);
             assert_eq!(clock.next_idle, now + times * IDLE_PAUSE);
-            assert_eq!(clock.next, now + 2 * SECOND);
+            assert_eq!(clock.take(now, PACE, false), Err(now + SECOND));
         }
         for _ in 0..40 {
             clock.refused(now, PACE, None, true);

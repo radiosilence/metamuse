@@ -14,7 +14,7 @@ use tokio::time::Instant;
 
 use crate::lookup::{Service, now};
 use crate::model::{Candidate, Found};
-use crate::net::{FetchError, Net, QUIET};
+use crate::net::{FetchError, Net, QUIET, idle_pause};
 use crate::sources::{Source, musicbrainz};
 use crate::store::{self, RESOLVE};
 use crate::worker;
@@ -49,6 +49,10 @@ pub struct Idle {
     looked_at: i64,
     /// What was refused, and until when it is passed over.
     refused: Vec<(i64, i64)>,
+    /// Rounds in a row that came to nothing for another reason, and when to try
+    /// the next. `net` slows down only for a host that says it is busy.
+    failed: u32,
+    resume_at: Instant,
     log: Log,
 }
 
@@ -65,12 +69,14 @@ impl Idle {
         let sharing = service.sources.iter().filter(|s| s.host() == host);
         let resolver = (host == musicbrainz::HOST).then_some(RESOLVE);
         Some(Self {
-            net: Arc::new(net.idle()?),
+            net: Arc::new(net.idle(host)?),
             source: source.clone(),
             queues: sharing.map(|s| s.name()).chain(resolver).collect(),
             chosen: VecDeque::new(),
             looked_at: 0,
             refused: Vec::new(),
+            failed: 0,
+            resume_at: Instant::now(),
             log: Log::new(source.name()),
         })
     }
@@ -121,9 +127,11 @@ impl Idle {
                 return Ok(true);
             }
             Some(Asked::Facts(targets, Err(error))) => {
+                self.slow_down();
                 worker::failed(service, name, targets, &error).await?;
             }
             Some(Asked::Records(artist, Err(error))) => {
+                self.slow_down();
                 tracing::warn!(source = name, %error, "an artist's records could not be read");
                 listed(service, artist, None).await?;
             }
@@ -132,8 +140,18 @@ impl Idle {
         Ok(true)
     }
 
+    /// A source that rejects one thing may take the next. One that rejects
+    /// everything, as Discogs does without a good token, is asked ever less.
+    fn slow_down(&mut self) {
+        self.failed += 1;
+        if self.failed > 1 {
+            self.resume_at = Instant::now() + idle_pause(self.failed - 1);
+        }
+    }
+
     async fn ask(&mut self, service: &Service) -> anyhow::Result<Option<Asked>> {
         tokio::time::sleep(BREATH).await;
+        tokio::time::sleep_until(self.resume_at).await;
         self.net.spare(self.source.host()).await;
         // From before looking, so that nothing answered meanwhile is missed.
         let mut changes = service.changes.subscribe();
@@ -142,6 +160,7 @@ impl Idle {
         if self.chosen.is_empty() {
             self.look(service, at).await?;
         }
+        let answered = self.net.answered();
         let asked = if self.chosen.is_empty() {
             let Some((artist, mbid)) = self.unlisted(service, at).await? else {
                 tokio::time::sleep(LOOK_AGAIN).await;
@@ -180,6 +199,12 @@ impl Idle {
         {
             tokio::time::sleep(QUIET).await;
             return Ok(None);
+        }
+        // Many answers need no request, or only one to another host.
+        if matches!(asked, Asked::Facts(_, Ok(_)) | Asked::Records(_, Ok(_)))
+            && self.net.answered() > answered
+        {
+            self.failed = 0;
         }
         Ok(Some(asked))
     }

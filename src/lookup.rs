@@ -354,14 +354,20 @@ impl Service {
         });
     }
 
-    /// Sources that have yet to answer about an entity, or whose answer is to be
-    /// replaced before it counts.
-    fn outstanding<'a>(&'a self, entity: &'a Entity) -> impl Iterator<Item = &'a Arc<dyn Source>> {
-        self.applicable(entity.kind).filter(|source| {
-            !entity
-                .facts
-                .iter()
-                .any(|f| f.source == source.name() && f.expires_at != SUPERSEDED)
+    /// Sources that have yet to answer about an entity, whose answer is to be
+    /// replaced before it counts, or that could not be asked and may be again.
+    fn outstanding<'a>(
+        &'a self,
+        entity: &'a Entity,
+        at: i64,
+    ) -> impl Iterator<Item = &'a Arc<dyn Source>> {
+        let counts = move |fact: &store::Fact| match fact.outcome {
+            Outcome::Failed => fact.expires_at > at,
+            _ => fact.expires_at != SUPERSEDED,
+        };
+        self.applicable(entity.kind).filter(move |source| {
+            let mut facts = entity.facts.iter();
+            !facts.any(|f| f.source == source.name() && counts(f))
         })
     }
 
@@ -371,7 +377,7 @@ impl Service {
             Held::Entity(None) | Held::Ref(None, _) => true,
             Held::Ref(Some(r), _) if r.expires_at == SUPERSEDED => true,
             Held::Entity(Some(entity)) | Held::Ref(_, Some(entity)) => {
-                self.outstanding(entity).next().is_some()
+                self.outstanding(entity, at).next().is_some()
             }
             Held::Ref(Some(r), None) => match r.outcome {
                 None => true,
@@ -428,7 +434,7 @@ impl Service {
                     .retain(|f| self.sources.iter().any(|s| s.name() == f.source));
                 // The soonest any of them could have something to add.
                 let retry_after = self
-                    .outstanding(&entity)
+                    .outstanding(&entity, at)
                     .map(|source| {
                         let rounds = depth(source.name()) / source.batch() as u32 + 1;
                         net::interval(source.host()) * rounds
