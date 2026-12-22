@@ -153,6 +153,7 @@ fn review(
     for r in &refs {
         verdict = verdict.replace(r.whole, "");
     }
+    let (verdict, linked) = unlinked(&verdict);
     let (rating, score, best) = rating(&verdict);
     let citation = refs
         .iter()
@@ -162,7 +163,8 @@ fn review(
         })
         .map(|content| cite(&content))
         .unwrap_or_default();
-    if rating.is_none() && citation.url.is_none() {
+    let url = citation.url.or(linked);
+    if rating.is_none() && url.is_none() {
         return None;
     }
     let cited = refs
@@ -178,7 +180,7 @@ fn review(
     let review = Review {
         publication,
         // A review cited from a printed magazine has no address of its own.
-        url: citation.url.unwrap_or_else(|| article.to_string()),
+        url: url.unwrap_or_else(|| article.to_string()),
         rating,
         score,
         best,
@@ -246,8 +248,79 @@ pub fn short(template: &Template) -> String {
     format!("short:{}", said.join("|")).to_lowercase()
 }
 
+/// A verdict without the links older articles give in place of a citation, and
+/// where the first of them leads: `8/10 [https://zine.example/r link]`. Where
+/// the words of a link are all there is, they are the verdict.
+fn unlinked(cell: &str) -> (String, Option<String>) {
+    let mut around = String::with_capacity(cell.len());
+    let mut within = String::new();
+    let mut url = None;
+    let mut rest = cell;
+    while let Some(link) = link(rest) {
+        around.push_str(link.before);
+        within.push_str(link.words);
+        url = url.or_else(|| address(link.url.to_string()));
+        rest = link.after;
+    }
+    around.push_str(rest);
+    let is_label = ["link", "review", "source"].contains(&text(&within).to_lowercase().as_str());
+    if rating(&around).0.is_none() && !is_label {
+        around.push_str(&within);
+    }
+    (around, url)
+}
+
+/// A link to another site: `[https://zine.example/r words]`.
+struct Link<'a> {
+    before: &'a str,
+    url: &'a str,
+    words: &'a str,
+    after: &'a str,
+}
+
+fn link(markup: &str) -> Option<Link<'_>> {
+    let at = ["[http://", "[https://"]
+        .iter()
+        .filter_map(|open| markup.find(open))
+        .min()?;
+    let inner = &markup[at + 1..];
+    let end = inner.find(']')?;
+    let (url, words) = inner[..end]
+        .split_once(char::is_whitespace)
+        .unwrap_or((&inner[..end], ""));
+    Some(Link {
+        before: &markup[..at],
+        url,
+        words,
+        after: &inner[end + 1..],
+    })
+}
+
+/// What Robert Christgau's marks stand for, which the template draws.
+fn christgau(mark: &str) -> Option<&str> {
+    Some(match mark {
+        "hm1" => "1-star Honorable Mention",
+        "hm2" => "2-star Honorable Mention",
+        "hm3" => "3-star Honorable Mention",
+        "neither" | "Neither" => "Neither",
+        "cut" | "Cut" => "Choice Cut",
+        "dud" | "Dud" => "Dud",
+        _ => {
+            let (grade, sign) = mark.split_at_checked(1)?;
+            let is_grade = ["A", "B", "C", "D", "E"].contains(&grade);
+            return (is_grade && ["", "+", "-"].contains(&sign)).then_some(mark);
+        }
+    })
+}
+
 /// A verdict as printed, and as a number out of another where it is one.
 fn rating(cell: &str) -> (Option<String>, Option<f64>, Option<f64>) {
+    let mark = templates(cell)
+        .find(|t| t.name == "rating-christgau")
+        .and_then(|t| christgau(t.get("1")?.trim()).map(str::to_string));
+    if mark.is_some() {
+        return (mark, None, None);
+    }
     let stars = templates(cell).find(|t| matches!(t.name.as_str(), "rating" | "stars"));
     let printed = match &stars {
         Some(t) => {
@@ -595,7 +668,16 @@ fn text(markup: &str) -> String {
         rest = inner.get(end + 2..).unwrap_or("");
     }
     shown.push_str(rest);
-    super::plain(&shown.replace("'''", "").replace("''", ""))
+
+    let mut out = String::with_capacity(shown.len());
+    let mut rest = shown.as_str();
+    while let Some(link) = link(rest) {
+        out.push_str(link.before);
+        out.push_str(link.words);
+        rest = link.after;
+    }
+    out.push_str(rest);
+    super::plain(&out.replace("'''", "").replace("''", ""))
 }
 
 fn without(source: &str, open: &str, close: &str) -> String {
@@ -784,6 +866,8 @@ mod tests {
             "{{Album ratings|rev1=Q|rev1score=5/5<ref>é",
             "{",
             "<ref",
+            "{{Album ratings|rev1=Q|rev1score=[https://é é}}",
+            "{{Album ratings|rev1=[https://é|rev1score={{Rating-Christgau|é}} [http://]}}",
             "é{{é|é}}é",
             "== Reception ==\n{{Album ratings|rev1=Q|rev1score=5/5<ref name=a/>}}\nQ [[é]é \"é\" é]].",
             "== Reception ==\n\"é{{'}}\"{{sfn|é}}{{é\"",
@@ -837,6 +921,65 @@ mod tests {
         assert_eq!(rating("()"), (None, None, None));
         let source = "{{Album ratings|rev1=Q|rev1score=(4.4/10)<ref>{{cite web|url=https://q.example/1}}</ref>}}";
         assert_eq!(reviews(source, ARTICLE)[0].score, Some(4.4));
+    }
+
+    #[test]
+    fn a_link_beside_a_score_leads_to_the_review() {
+        let source = "{{Album ratings|rev1=[[AllMusic]]|rev1score={{rating|3|5}} [https://all.example/kills link]\
+            |rev2=[[Drowned in Sound]]|rev2score=8/10 [http://dis.example/kills link]\
+            |rev3=[[Robert Christgau]]|rev3score={{rating-Christgau|hm2}} [http://rc.example/?id=1 link]\
+            |rev4=Zine|rev4score=[https://zine.example/kills 7/10]\
+            |rev5=[https://q.example Q]|rev5score=4/5\
+            |rev6=NME|rev6score=[https://nme.example/kills]\
+            |rev7=Mojo|rev7score=[https://mojo.example/kills link]}}";
+        let read: Vec<_> = reviews(source, ARTICLE)
+            .into_iter()
+            .map(|r| (r.publication, r.rating.unwrap_or_default(), r.score, r.url))
+            .collect();
+        let row = |name: &str, rating: &str, score, url: &str| {
+            (name.to_string(), rating.to_string(), score, url.to_string())
+        };
+        assert_eq!(
+            read,
+            [
+                row("AllMusic", "3/5", Some(3.0), "https://all.example/kills"),
+                row(
+                    "Drowned in Sound",
+                    "8/10",
+                    Some(8.0),
+                    "http://dis.example/kills"
+                ),
+                row(
+                    "Robert Christgau",
+                    "2-star Honorable Mention",
+                    None,
+                    "http://rc.example/?id=1"
+                ),
+                row("Zine", "7/10", Some(7.0), "https://zine.example/kills"),
+                row("Q", "4/5", Some(4.0), ARTICLE),
+                row("NME", "", None, "https://nme.example/kills"),
+                row("Mojo", "", None, "https://mojo.example/kills"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_citation_is_preferred_to_a_link() {
+        let source = "{{Album ratings|rev1=Q|rev1score=4/5 [https://q.example/old link]<ref>{{cite web|url=https://q.example/new}}</ref>}}";
+        assert_eq!(reviews(source, ARTICLE)[0].url, "https://q.example/new");
+    }
+
+    #[test]
+    fn christgaus_marks_are_read() {
+        for (mark, printed) in [
+            ("A-", Some("A-")),
+            ("B", Some("B")),
+            ("dud", Some("Dud")),
+            ("é", None),
+        ] {
+            let (rating, ..) = rating(&format!("{{{{Rating-Christgau|{mark}}}}}"));
+            assert_eq!(rating.as_deref(), printed);
+        }
     }
 
     #[test]
