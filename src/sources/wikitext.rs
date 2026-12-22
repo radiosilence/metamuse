@@ -255,7 +255,18 @@ fn rating(cell: &str) -> (Option<String>, Option<f64>, Option<f64>) {
             let best = t.get("2").map_or("5", str::trim);
             format!("{score}/{best}")
         }
-        None => text(cell),
+        None => {
+            let printed = text(cell);
+            // `(5.1/10)`, but not `(A) or (B)`, nor the year in `(1998)`.
+            let inner = printed
+                .strip_prefix('(')
+                .and_then(|rest| rest.strip_suffix(')'))
+                .filter(|inner| match inner.split_once(')') {
+                    Some((before, _)) => before.contains('('),
+                    None => inner.parse::<f64>().is_err(),
+                });
+            inner.map_or(printed.as_str(), str::trim).to_string()
+        }
     };
     if printed.is_empty() {
         return (None, None, None);
@@ -806,6 +817,26 @@ mod tests {
         }
         let live = url("|url-status=live");
         assert_eq!(live.as_deref(), Some("https://zine.example/r"));
+    }
+
+    #[test]
+    fn brackets_around_a_whole_verdict_are_not_part_of_it() {
+        for (cell, printed, score, best) in [
+            ("(5.1/10)", "5.1/10", Some(5.1), Some(10.0)),
+            ("(''9/10'') ", "9/10", Some(9.0), Some(10.0)),
+            ("(85%)", "85%", Some(85.0), Some(100.0)),
+            ("(B+)", "B+", None, None),
+            ("(Positive)", "Positive", None, None),
+            ("(mixed (at first))", "mixed (at first)", None, None),
+            ("(A) or (B)", "(A) or (B)", None, None),
+            ("{{unknown|4}} (1998)", "(1998)", None, None),
+            ("8.1/10 (1998)", "8.1/10 (1998)", Some(8.1), Some(10.0)),
+        ] {
+            assert_eq!(rating(cell), (Some(printed.into()), score, best), "{cell}");
+        }
+        assert_eq!(rating("()"), (None, None, None));
+        let source = "{{Album ratings|rev1=Q|rev1score=(4.4/10)<ref>{{cite web|url=https://q.example/1}}</ref>}}";
+        assert_eq!(reviews(source, ARTICLE)[0].score, Some(4.4));
     }
 
     #[test]

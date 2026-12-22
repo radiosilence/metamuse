@@ -291,7 +291,7 @@ fn opinion(before: &str, quotation: &str) -> bool {
 /// Where the words inside each pair of quotation marks are, or nothing if the
 /// marks do not pair up: an inch mark or a slip would turn everything after it
 /// inside out.
-fn quotations(text: &str) -> Option<Vec<Range<usize>>> {
+pub fn quotations(text: &str) -> Option<Vec<Range<usize>>> {
     let marks: Vec<usize> = text.match_indices('"').map(|(at, _)| at).collect();
     let (pairs, []) = marks.as_chunks::<2>() else {
         return None;
@@ -314,7 +314,7 @@ fn quotations(text: &str) -> Option<Vec<Range<usize>>> {
 
 /// The sentences of a paragraph, each with the citations after it and without
 /// the space before it.
-fn sentences(text: &str, quotations: &[Range<usize>]) -> Vec<Range<usize>> {
+pub fn sentences(text: &str, quotations: &[Range<usize>]) -> Vec<Range<usize>> {
     let mut sentences = Vec::new();
     let mut start = 0;
     for (at, _) in text.match_indices(['.', '!', '?']) {
