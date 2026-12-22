@@ -87,7 +87,7 @@ Over GET, a complete answer carries an `ETag` and a `Cache-Control` that runs un
 | Source | Gives |
 |---|---|
 | MusicBrainz | Names, genres, links, and the search that turns a name into an id |
-| Wikidata | Which article, pictures, Deezer page and Apple artist belong to an id |
+| Wikidata | Which article, pictures, Deezer page, Apple artist and Discogs page belong to an id |
 | Wikipedia | Biographies and descriptions, controversies, and the scores in an album's table of reviews |
 | Wikimedia Commons | Photographs said to depict the artist, with author and licence |
 | Cover Art Archive | Front covers |
