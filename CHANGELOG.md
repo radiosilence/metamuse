@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1
+
+### Fixed
+
+- **Controversies under other headings are found.** Sections such as "Legal issues", "Abuse allegations" and "Antisemitism" count, where only a heading containing "controversy" did.
+- **Fewer pictures that are not of the artist.** Sheet music, charts and signatures from an artist's Commons category are left out, and files named after the artist come before the others.
+
 ## 0.2.0
 
 ### Added
