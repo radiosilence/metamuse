@@ -13,9 +13,9 @@ use parking_lot::Mutex;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::model::{Candidate, Found, Kind, Query, Similar, fold};
+use crate::model::{Candidate, Found, Kind, Query, Review, Similar, fold};
 use crate::net;
-use crate::sources::{Source, musicbrainz};
+use crate::sources::{Source, musicbrainz, previews};
 use crate::store::changes::{self, Page, Position};
 use crate::store::{
     self, BACKGROUND, Db, Entity, INTERACTIVE, Limits, Outcome, RESOLVE, SUPERSEDED, Work,
@@ -521,6 +521,7 @@ impl Service {
             }
             all.motion.extend(found.motion);
             all.reviews.extend(found.reviews);
+            all.excerpts.extend(found.excerpts);
             all.controversies.extend(found.controversies);
             all.links.extend(found.links);
             for artist in found.similar {
@@ -533,6 +534,12 @@ impl Service {
                 if !all.similar.iter().any(known) {
                     all.similar.push(artist);
                 }
+            }
+        }
+        for excerpt in all.excerpts.drain(..) {
+            let of_it = |r: &&mut Review| previews::is_same_page(&r.url, &excerpt.url);
+            for review in all.reviews.iter_mut().filter(of_it) {
+                review.excerpt.get_or_insert_with(|| excerpt.text.clone());
             }
         }
         // The others stand in for an article.

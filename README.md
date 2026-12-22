@@ -143,12 +143,13 @@ The comparison is of what each source says, so an answer is now and then listed 
 | Deezer | An artist's picture and related artists |
 | iTunes | Previews of an artist's music videos, as MP4 |
 | CritiqueBrainz | Reviews under Creative Commons licences, in full |
+| Pitchfork, The Guardian, NME, Slant, Drowned in Sound | The line that the page of one of their reviews gives for link previews, for reviews that Wikipedia lists and nobody quotes |
 
 A biography from Wikipedia is the opening of the artist's article. Where that is under 300 characters, as it often is for little-known bands, the prose of the sections after it is added until it no longer is, to the end of a section or about 1,500 characters.
 
 A controversy is a section of the artist's Wikipedia article, or the opening of an article of its own, under Wikipedia's heading. It is included only where that heading says what it is: a chapter of a career that mentions one among other things is left out, so an artist without any here may still have had some.
 
-A review's `excerpt` is a few of its own words, for or against. Those of the reviews that Wikipedia lists are quotations from its account of a record's reception. One is included only where its sentence names no other critic or publication and cites the same review as the score, so most reviews have none.
+A review's `excerpt` is a few of its own words, for or against. Those of the reviews that Wikipedia lists are quotations from its account of a record's reception. One is included only where its sentence names no other critic or publication and cites the same review as the score, so most reviews have none. For five publications the review's own page is read instead, as far as its `robots.txt` allows: `excerpt` is then how the page describes the review, or how the review begins, a sentence or two at most. Sites that refuse automated requests are left alone.
 
 Every text and picture names its source, and its licence where it has one. Pictures and video are linked to where they are kept. Apple offers its previews for streaming beside a link to the video, so show each `motion` item with its `link`.
 

@@ -10,6 +10,7 @@ mod discogs;
 mod itunes;
 mod listenbrainz;
 pub mod musicbrainz;
+pub mod previews;
 mod quotations;
 mod theaudiodb;
 mod wikidata;
@@ -23,18 +24,19 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::model::{Found, Ids, Kind, fold};
+use crate::model::{Found, Ids, Kind, Review, fold};
 use crate::net::{FetchError, Net};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// What a source is asked about: an entity, and where the sources it
-/// [`needs`](Source::needs) said to look.
+/// [`needs`](Source::needs) said to look, with the reviews they found.
 #[derive(Debug, Clone)]
 pub struct Subject {
     pub kind: Kind,
     pub mbid: String,
     pub ids: Ids,
+    pub reviews: Vec<Review>,
 }
 
 /// One answer for each subject asked about, in the same order; `None` where
@@ -58,7 +60,8 @@ pub trait Source: Send + Sync {
         &[Kind::Artist, Kind::Album]
     }
 
-    /// Sources to hear from first, because they give the ids this one needs.
+    /// Sources to hear from first, because they give the ids or the reviews this
+    /// one needs.
     fn needs(&self) -> &'static [&'static str] {
         &[]
     }
@@ -95,6 +98,9 @@ pub fn registry(discogs: Option<String>) -> Vec<Arc<dyn Source>> {
         Arc::new(itunes::Itunes),
         Arc::new(critiquebrainz::CritiqueBrainz),
     ];
+    for preview in previews::all() {
+        sources.push(Arc::new(preview));
+    }
     if let Some(token) = discogs {
         // After Bandcamp, whose notes are more often about the music.
         let bandcamp = sources.iter().position(|s| s.name() == "bandcamp");

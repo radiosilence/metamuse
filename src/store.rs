@@ -619,15 +619,24 @@ fn subjects(
         // Wikidata's ids are checked by people more than MusicBrainz's links,
         // so the last source named is preferred.
         let mut ids = Ids::default();
+        let mut reviews = Vec::new();
         for need in source.needs().iter().rev() {
             let found: Option<Found> = conn
                 .prepare_cached("SELECT body FROM facts WHERE entity_id = ?1 AND source = ?2")?
                 .query_row(params![target, need], |r| json(r, 0))
                 .optional()?
                 .flatten();
-            ids = ids.or(found.unwrap_or_default().ids);
+            let found = found.unwrap_or_default();
+            ids = ids.or(found.ids);
+            reviews.extend(found.reviews);
         }
-        subjects.push((target, Subject { kind, mbid, ids }));
+        let subject = Subject {
+            kind,
+            mbid,
+            ids,
+            reviews,
+        };
+        subjects.push((target, subject));
     }
     Ok(subjects)
 }
