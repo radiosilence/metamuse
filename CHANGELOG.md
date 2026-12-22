@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.0
+
+### Fixed
+
+- **More controversies, and fewer that are not.** Controversies with a Wikipedia article of their own are included, as are sections on sexual offences and criminal convictions. A chapter of a career that mentions a controversy among other things is no longer called one.
+- **Fewer pictures that are not of the artist.** Wikimedia Commons is asked for the files whose structured data says that they depict the artist, and their category is read only where few do. Most tickets, sleeves, houses, statues and fan art are left out, and pictures from different occasions come first.
+
 ## 0.4.0
 
 ### Added
