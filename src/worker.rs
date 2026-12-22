@@ -1,6 +1,6 @@
 //! Works through the queues: one task for each source, and one that turns
-//! names into ids. A task asks one thing at a time, stores the answer, and
-//! sleeps until there is something else to ask.
+//! names into ids. A task asks one thing at a time, stores the answer, and with
+//! nothing left to ask turns to [`idle`](crate::idle) work.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,7 +8,9 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use crate::idle::Idle;
 use crate::lookup::{Service, now};
+use crate::model::Found;
 use crate::net::{FetchError, Net};
 use crate::sources::{Source, Subject, musicbrainz};
 use crate::store::{self, RESOLVE};
@@ -26,11 +28,23 @@ pub fn start(service: &Arc<Service>, net: Net) -> JoinSet<()> {
         workers.spawn(async move {
             let name = source.name();
             let mut changes = service.changes.subscribe();
+            let mut idle = Idle::new(&service, &source, &net);
             loop {
                 changes.mark_unchanged();
-                match fetch(&service, &net, &source).await {
-                    Ok(true) => service.changed(),
-                    Ok(false) => idle(&service, name, &mut changes).await,
+                let worked = match (fetch(&service, &net, &source).await, &mut idle) {
+                    (Ok(true), idle) => {
+                        if let Some(idle) = idle {
+                            idle.was_busy();
+                        }
+                        service.changed();
+                        Ok(true)
+                    }
+                    (Ok(false), Some(idle)) => idle.work(&service, &mut changes).await,
+                    (fetched, _) => fetched,
+                };
+                match worked {
+                    Ok(true) => {}
+                    Ok(false) => wait(&service, name, &mut changes).await,
                     Err(e) => {
                         tracing::error!(source = name, error = format!("{e:#}"), "worker failed");
                         tokio::time::sleep(DATABASE_PAUSE).await;
@@ -46,7 +60,7 @@ pub fn start(service: &Arc<Service>, net: Net) -> JoinSet<()> {
             changes.mark_unchanged();
             match resolve(&service, &net).await {
                 Ok(true) => service.changed(),
-                Ok(false) => idle(&service, RESOLVE, &mut changes).await,
+                Ok(false) => wait(&service, RESOLVE, &mut changes).await,
                 Err(e) => {
                     tracing::error!(source = RESOLVE, error = format!("{e:#}"), "worker failed");
                     tokio::time::sleep(DATABASE_PAUSE).await;
@@ -59,7 +73,7 @@ pub fn start(service: &Arc<Service>, net: Net) -> JoinSet<()> {
 
 /// Waits for something to be queued or answered, or for a postponed job to
 /// come due.
-async fn idle(service: &Service, source: &'static str, changes: &mut watch::Receiver<()>) {
+async fn wait(service: &Service, source: &'static str, changes: &mut watch::Receiver<()>) {
     let at = now();
     let due = service
         .db
@@ -87,41 +101,47 @@ async fn fetch(
 ) -> anyhow::Result<bool> {
     let at = now();
     let next = source.clone();
-    let jobs = service
+    let subjects = service
         .db
         .run(move |c| store::next_subjects(c, &*next, at))
         .await?;
-    if jobs.is_empty() {
+    if subjects.is_empty() {
         return Ok(false);
     }
-    let (targets, subjects): (Vec<i64>, Vec<Subject>) =
-        jobs.into_iter().map(|j| (j.target, j.subject)).unzip();
+    let (targets, subjects): (Vec<i64>, Vec<Subject>) = subjects.into_iter().unzip();
     let asked = {
         let (net, source) = (net.clone(), source.clone());
         guarded(async move { source.fetch(&net, &subjects).await }).await
     };
-    let source = source.clone();
-    let at = now();
     match asked {
-        Ok(answers) => {
-            let (sources, limits) = (service.sources.clone(), service.limits);
-            service
-                .db
-                .run(move |c| {
-                    let tx = store::write(c)?;
-                    for (target, found) in targets.iter().zip(&answers) {
-                        match found.as_ref().and_then(|f| f.merged_into.as_deref()) {
-                            Some(id) => store::merged(&tx, *target, id, &sources, limits, at)?,
-                            None => store::answer(&tx, &*source, *target, found.as_ref(), at)?,
-                        }
-                    }
-                    tx.commit()
-                })
-                .await?;
-        }
+        Ok(answers) => store(service, source, targets, answers).await?,
         Err(e) => failed(service, source.name(), targets, &e).await?,
     }
     Ok(true)
+}
+
+/// Stores what a source said about each of `targets`.
+pub async fn store(
+    service: &Service,
+    source: &Arc<dyn Source>,
+    targets: Vec<i64>,
+    answers: Vec<Option<Found>>,
+) -> anyhow::Result<()> {
+    let (source, sources) = (source.clone(), service.sources.clone());
+    let (limits, at) = (service.limits, now());
+    service
+        .db
+        .run(move |c| {
+            let tx = store::write(c)?;
+            for (target, found) in targets.iter().zip(&answers) {
+                match found.as_ref().and_then(|f| f.merged_into.as_deref()) {
+                    Some(id) => store::merged(&tx, *target, id, &sources, limits, at)?,
+                    None => store::answer(&tx, &*source, *target, found.as_ref(), at)?,
+                }
+            }
+            tx.commit()
+        })
+        .await
 }
 
 async fn resolve(service: &Service, net: &Arc<Net>) -> anyhow::Result<bool> {
@@ -150,7 +170,9 @@ async fn resolve(service: &Service, net: &Arc<Net>) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-async fn failed(
+/// Puts off whatever a source could not answer about, or gives up on it for a
+/// while where asking again is no use.
+pub async fn failed(
     service: &Service,
     source: &'static str,
     targets: Vec<i64>,
@@ -179,7 +201,7 @@ async fn failed(
 
 /// Runs a request in a task of its own, so that a parser that panics on
 /// something unforeseen loses one answer and not the worker.
-async fn guarded<T: Send + 'static>(
+pub async fn guarded<T: Send + 'static>(
     request: impl Future<Output = Result<T, FetchError>> + Send + 'static,
 ) -> Result<T, FetchError> {
     // Dropped with the worker, so a request does not outlive it.

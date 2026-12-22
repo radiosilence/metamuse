@@ -166,7 +166,7 @@ mod tests {
 
     #[test]
     fn an_error_sent_as_a_success_is_still_an_error() {
-        let net = Net::new().unwrap();
+        let net = Net::new(0).unwrap();
         let answer = |json| ok::<Related>(&net, serde_json::from_str(json).unwrap());
         assert!(matches!(
             answer(r#"{"error":{"type":"DataException","message":"no data","code":800}}"#),

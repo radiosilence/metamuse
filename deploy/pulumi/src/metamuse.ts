@@ -50,6 +50,11 @@ export function createMetamuse(
     discogsToken?: pulumi.Input<string>;
     /** Artists and albums kept before those longest unasked for make way. */
     maxEntities?: number;
+    /**
+     * Percent of each source's pace spent on improving what is held while
+     * nobody asks: 25 unless given, 50 at most, and 0 for none.
+     */
+    idlePercent?: number;
     /** A Secret to pull the image with, while its repository is private. */
     imagePullSecret?: pulumi.Input<string>;
     limits?: { cpu: string; memory: string };
@@ -160,8 +165,18 @@ export function createMetamuse(
                   ...(opts.maxEntities === undefined
                     ? []
                     : [{ name: "MAX_ENTITIES", value: String(opts.maxEntities) }]),
+                  ...(opts.idlePercent === undefined
+                    ? []
+                    : [{ name: "IDLE_PERCENT", value: String(opts.idlePercent) }]),
                 ],
                 readinessProbe: { httpGet: { path: "/healthz", port: "http" }, periodSeconds: 10 },
+                // The first start of a new version may read the whole database.
+                // The liveness probe waits for this one, for up to ten minutes.
+                startupProbe: {
+                  httpGet: { path: "/healthz", port: "http" },
+                  periodSeconds: 5,
+                  failureThreshold: 120,
+                },
                 livenessProbe: {
                   httpGet: { path: "/healthz", port: "http" },
                   initialDelaySeconds: 5,

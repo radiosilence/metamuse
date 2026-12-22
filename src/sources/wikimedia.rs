@@ -57,7 +57,7 @@ mod tests {
 
     #[test]
     fn an_error_that_will_pass_is_worth_asking_again() {
-        let net = Net::new().expect("a client");
+        let net = Net::new(0).expect("a client");
         let transient = |code| {
             let body = json!({"error": {"code": code, "info": "why"}});
             checked(&net, "commons.wikimedia.org", Some(body))

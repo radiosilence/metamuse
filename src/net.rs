@@ -5,14 +5,20 @@
 //! dropped connection) pauses that host alone: for as long as `Retry-After`
 //! says, else for twice as long after each refusal in a row. Callers ask for
 //! nothing but an answer; how fast to ask is decided here.
+//!
+//! Requests that nobody is waiting for go through [`Net::idle`]. They keep to a
+//! share of each host's pace, begin only when nobody has asked the host for a
+//! while, and are dropped as soon as somebody does.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
 use reqwest::{RequestBuilder, StatusCode, header};
 use serde::de::DeserializeOwned;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio::time::Instant;
 
 /// Names the service and where to complain about it. Wikimedia allows 200
@@ -34,6 +40,25 @@ const MAX_BODY: usize = 8 * 1024 * 1024;
 const MAX_PAUSE: Duration = Duration::from_secs(24 * 60 * 60);
 /// The longest pause for refusals that name no time.
 const MAX_BACKOFF: Duration = Duration::from_secs(10 * 60);
+/// How long after somebody's request to a host it counts as idle.
+pub const QUIET: Duration = if cfg!(test) {
+    Duration::from_millis(10)
+} else {
+    Duration::from_secs(30)
+};
+/// How long idle work leaves a host alone after a refusal, unless that names a
+/// longer time. Each in a row that it meets itself doubles this, up to
+/// `MAX_IDLE_PAUSE`. MusicBrainz can refuse half of what it is asked, for a limit
+/// that everybody shares, so much longer would leave next to nothing done.
+const IDLE_PAUSE: Duration = Duration::from_secs(60);
+const MAX_IDLE_PAUSE: Duration = Duration::from_secs(60 * 60);
+
+/// For how long idle work stops after so many refusals in a row.
+pub fn idle_pause(refusals: u32) -> Duration {
+    IDLE_PAUSE
+        .saturating_mul(1 << (refusals.clamp(1, 16) - 1))
+        .min(MAX_IDLE_PAUSE)
+}
 
 pub struct Policy {
     pub host: &'static str,
@@ -84,6 +109,9 @@ pub enum FetchError {
     /// As `Rejected`: the answer was not in the shape expected.
     #[error("{host} sent something unreadable: {reason}")]
     Unreadable { host: String, reason: String },
+    /// An idle request that was dropped, or not sent, for somebody's.
+    #[error("{host} is wanted by somebody")]
+    GaveWay { host: String },
 }
 
 impl FetchError {
@@ -93,27 +121,79 @@ impl FetchError {
 }
 
 struct Host {
-    interval: Duration,
+    pace: Pace,
     permits: Semaphore,
     clock: Mutex<Clock>,
+    /// Requests in line or under way that somebody is waiting for.
+    callers: watch::Sender<usize>,
+}
+
+impl Host {
+    fn called(&self) -> Called<'_> {
+        self.callers.send_modify(|n| *n += 1);
+        Called(&self.callers)
+    }
+}
+
+struct Called<'a>(&'a watch::Sender<usize>);
+
+impl Drop for Called<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Pace {
+    /// From one request to the next.
+    interval: Duration,
+    /// From one idle request to the next.
+    idle: Duration,
+    /// From somebody's request to an idle one.
+    quiet: Duration,
 }
 
 /// When a host may next be asked. Takes the time rather than reading it, so
 /// its arithmetic is tested without waiting.
 struct Clock {
     next: Instant,
-    refusals: u32,
+    /// As `next`, for an idle request, which waits for both.
+    next_idle: Instant,
+    refusals: Refusals,
     /// `refusals` before the last answer, in case that turns out to be one.
-    before: u32,
+    before: Refusals,
+}
+
+/// In a row. Those of idle work are apart, since somebody waits through the
+/// pause that the others make.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct Refusals {
+    asked: u32,
+    idle: u32,
 }
 
 impl Clock {
-    /// Claims the next slot, or says when to try for it.
-    fn take(&mut self, now: Instant, interval: Duration) -> Result<(), Instant> {
-        if now < self.next {
-            return Err(self.next);
+    fn new(now: Instant, pace: Pace) -> Self {
+        Self {
+            next: now,
+            next_idle: now + pace.quiet,
+            refusals: Refusals::default(),
+            before: Refusals::default(),
         }
-        self.next = now + interval;
+    }
+
+    /// Claims the next slot, or says when to try for it.
+    fn take(&mut self, now: Instant, pace: Pace, idle: bool) -> Result<(), Instant> {
+        let (next, rest) = if idle {
+            (self.next.max(self.next_idle), pace.idle)
+        } else {
+            (self.next, pace.quiet)
+        };
+        if now < next {
+            return Err(next);
+        }
+        self.next = now + pace.interval;
+        self.next_idle = self.next_idle.max(now + rest);
         Ok(())
     }
 
@@ -122,44 +202,103 @@ impl Clock {
     }
 
     /// The last answer was a refusal in other words.
-    fn refused_after_all(&mut self, now: Instant, interval: Duration) {
+    fn refused_after_all(&mut self, now: Instant, pace: Pace, idle: bool) {
         self.refusals = self.before;
-        self.refused(now, interval, None);
+        self.refused(now, pace, None, idle);
     }
 
-    fn refused(&mut self, now: Instant, interval: Duration, retry_after: Option<Duration>) {
-        self.refusals = self.refusals.saturating_add(1);
-        let backoff = interval
-            .max(Duration::from_millis(500))
-            .saturating_mul(1 << self.refusals.min(16))
-            .min(MAX_BACKOFF);
-        let pause = retry_after.map_or(backoff, |asked| asked.max(interval).min(MAX_PAUSE));
+    fn refused(&mut self, now: Instant, pace: Pace, retry_after: Option<Duration>, idle: bool) {
+        let Refusals { asked, idle: idly } = &mut self.refusals;
+        let backoff = if idle {
+            *idly = idly.saturating_add(1);
+            pace.interval
+        } else {
+            *asked = asked.saturating_add(1);
+            pace.interval
+                .max(Duration::from_millis(500))
+                .saturating_mul(1 << (*asked).min(16))
+                .min(MAX_BACKOFF)
+        };
+        let pause = retry_after.map_or(backoff, |asked| asked.max(pace.interval).min(MAX_PAUSE));
         self.next = self.next.max(now + pause);
+        self.next_idle = self.next_idle.max(now + idle_pause(self.refusals.idle));
     }
 }
 
+#[derive(Clone)]
 pub struct Net {
     http: reqwest::Client,
-    hosts: HashMap<&'static str, Host>,
+    hosts: Arc<HashMap<&'static str, Host>>,
     /// A test's stand-in for every host, addressed `<base>/<host>/<path>`.
     stand_in: Option<String>,
+    /// Of each host's pace, what idle requests may use.
+    idle_percent: u32,
+    /// Set where nobody is waiting for what this one asks.
+    idle: Option<Arc<Idle>>,
+}
+
+struct Idle {
+    host: &'static str,
+    /// Requests to it that were answered.
+    answered: AtomicUsize,
 }
 
 impl Net {
-    pub fn new() -> reqwest::Result<Self> {
+    /// `idle_percent` of each host's pace is for idle requests; at 0 there are
+    /// none.
+    pub fn new(idle_percent: u32) -> reqwest::Result<Self> {
         Ok(Self {
             http: client(true)?,
-            hosts: hosts(|p| p.interval),
+            hosts: hosts(idle_percent, |p| p.interval),
             stand_in: None,
+            idle_percent,
+            idle: None,
         })
     }
 
     #[cfg(test)]
-    pub fn against(base: String) -> Self {
+    pub fn against(base: String, idle_percent: u32) -> Self {
         Self {
             http: client(false).expect("static client configuration"),
-            hosts: hosts(|_| Duration::ZERO),
+            hosts: hosts(idle_percent, |_| Duration::ZERO),
             stand_in: Some(base),
+            idle_percent,
+            idle: None,
+        }
+    }
+
+    /// The same hosts, for requests that nobody is waiting for by a source at
+    /// `host`. `None` where there are to be none.
+    pub fn idle(&self, host: &'static str) -> Option<Self> {
+        (self.idle_percent > 0).then(|| Self {
+            idle: Some(Arc::new(Idle {
+                host,
+                answered: AtomicUsize::new(0),
+            })),
+            ..self.clone()
+        })
+    }
+
+    /// How many idle requests the source's own host has answered.
+    pub fn answered(&self) -> usize {
+        let idle = self.idle.as_ref();
+        idle.map_or(0, |idle| idle.answered.load(Ordering::Relaxed))
+    }
+
+    /// Waits until `host` has a request to spare.
+    pub async fn spare(&self, host: &str) {
+        let Some(host) = self.hosts.get(host) else {
+            return;
+        };
+        loop {
+            let at = {
+                let clock = host.clock.lock();
+                clock.next.max(clock.next_idle)
+            };
+            if at <= Instant::now() {
+                return;
+            }
+            tokio::time::sleep_until(at).await;
         }
     }
 
@@ -230,13 +369,40 @@ impl Net {
             host: name.to_string(),
             reason: "not a host this service contacts".to_string(),
         })?;
+        let Some(idle) = &self.idle else {
+            let _called = host.called();
+            return self.send(name, host, request).await;
+        };
+        let mut callers = host.callers.subscribe();
+        let body = tokio::select! {
+            biased;
+            _ = callers.wait_for(|callers| *callers > 0) => Err(FetchError::GaveWay {
+                host: name.to_string(),
+            }),
+            body = self.send(name, host, request) => body,
+        };
+        if body.is_ok() && name == idle.host {
+            idle.answered.fetch_add(1, Ordering::Relaxed);
+        }
+        body
+    }
+
+    async fn send(
+        &self,
+        name: &str,
+        host: &Host,
+        request: RequestBuilder,
+    ) -> Result<Option<Vec<u8>>, FetchError> {
         let _permit = host
             .permits
             .acquire()
             .await
             .expect("the semaphore is never closed");
         loop {
-            let slot = host.clock.lock().take(Instant::now(), host.interval);
+            let slot = host
+                .clock
+                .lock()
+                .take(Instant::now(), host.pace, self.idle.is_some());
             match slot {
                 Ok(()) => break,
                 Err(at) => tokio::time::sleep_until(at).await,
@@ -245,7 +411,7 @@ impl Net {
         let unavailable = |reason: String, retry_after: Option<Duration>| {
             host.clock
                 .lock()
-                .refused(Instant::now(), host.interval, retry_after);
+                .refused(Instant::now(), host.pace, retry_after, self.idle.is_some());
             FetchError::Unavailable {
                 host: name.to_string(),
                 reason,
@@ -307,7 +473,9 @@ impl Net {
     /// with a 200, and Apple's with a 403.
     pub fn refused(&self, host: &str, reason: String) -> FetchError {
         if let Some(h) = self.hosts.get(host) {
-            h.clock.lock().refused_after_all(Instant::now(), h.interval);
+            h.clock
+                .lock()
+                .refused_after_all(Instant::now(), h.pace, self.idle.is_some());
         }
         FetchError::Unavailable {
             host: host.to_string(),
@@ -351,22 +519,26 @@ fn client(https_only: bool) -> reqwest::Result<reqwest::Client> {
         .build()
 }
 
-fn hosts(interval: impl Fn(&Policy) -> Duration) -> HashMap<&'static str, Host> {
-    POLICIES
-        .iter()
-        .map(|p| {
-            let host = Host {
-                interval: interval(p),
-                permits: Semaphore::new(p.concurrency),
-                clock: Mutex::new(Clock {
-                    next: Instant::now(),
-                    refusals: 0,
-                    before: 0,
-                }),
-            };
-            (p.host, host)
-        })
-        .collect()
+fn hosts(
+    idle_percent: u32,
+    interval: impl Fn(&Policy) -> Duration,
+) -> Arc<HashMap<&'static str, Host>> {
+    let hosts = POLICIES.iter().map(|p| {
+        let interval = interval(p);
+        let pace = Pace {
+            interval,
+            idle: interval * 100 / idle_percent.max(1),
+            quiet: QUIET,
+        };
+        let host = Host {
+            pace,
+            permits: Semaphore::new(p.concurrency),
+            clock: Mutex::new(Clock::new(Instant::now(), pace)),
+            callers: watch::Sender::new(0),
+        };
+        (p.host, host)
+    });
+    Arc::new(hosts.collect())
 }
 
 /// `Retry-After` in either of its forms, seconds or a date.
@@ -383,47 +555,84 @@ mod tests {
     use super::*;
 
     const SECOND: Duration = Duration::from_secs(1);
-
-    fn clock(now: Instant) -> Clock {
-        Clock {
-            next: now,
-            refusals: 0,
-            before: 0,
-        }
-    }
+    const PACE: Pace = Pace {
+        interval: SECOND,
+        idle: Duration::from_secs(4),
+        quiet: Duration::from_secs(30),
+    };
 
     #[test]
     fn requests_to_a_host_are_spaced_by_its_interval() {
         let now = Instant::now();
-        let mut clock = clock(now);
-        assert_eq!(clock.take(now, SECOND), Ok(()));
-        assert_eq!(clock.take(now, SECOND), Err(now + SECOND));
-        assert_eq!(clock.take(now + SECOND, SECOND), Ok(()));
+        let mut clock = Clock::new(now, PACE);
+        assert_eq!(clock.take(now, PACE, false), Ok(()));
+        assert_eq!(clock.take(now, PACE, false), Err(now + SECOND));
+        assert_eq!(clock.take(now + SECOND, PACE, false), Ok(()));
+    }
+
+    #[test]
+    fn an_idle_request_waits_for_quiet_and_then_keeps_a_slower_pace() {
+        let start = Instant::now();
+        let mut clock = Clock::new(start, PACE);
+        assert_eq!(clock.take(start, PACE, true), Err(start + PACE.quiet));
+        let now = start + PACE.quiet;
+        assert_eq!(clock.take(now, PACE, true), Ok(()));
+        assert_eq!(clock.take(now, PACE, true), Err(now + PACE.idle));
+        // Somebody asks, and waits no longer than after any other request.
+        assert_eq!(clock.take(now, PACE, false), Err(now + SECOND));
+        let now = now + SECOND;
+        assert_eq!(clock.take(now, PACE, false), Ok(()));
+        assert_eq!(clock.take(now, PACE, true), Err(now + PACE.quiet));
     }
 
     #[test]
     fn refusals_in_a_row_double_the_pause_up_to_a_limit() {
         let now = Instant::now();
-        let mut clock = clock(now);
-        clock.refused(now, SECOND, None);
+        let mut clock = Clock::new(now, PACE);
+        clock.refused(now, PACE, None, false);
         assert_eq!(clock.next, now + 2 * SECOND);
-        clock.refused(now, SECOND, None);
+        clock.refused(now, PACE, None, false);
         assert_eq!(clock.next, now + 4 * SECOND);
         for _ in 0..40 {
-            clock.refused(now, SECOND, None);
+            clock.refused(now, PACE, None, false);
         }
         assert_eq!(clock.next, now + MAX_BACKOFF);
+        assert_eq!(clock.next_idle, now + IDLE_PAUSE);
         clock.answered();
-        assert_eq!(clock.refusals, 0);
+        assert_eq!(clock.refusals, Refusals::default());
+    }
+
+    #[test]
+    fn refusals_of_idle_work_pause_it_for_longer_and_nobody_else() {
+        let now = Instant::now();
+        let mut clock = Clock::new(now, PACE);
+        for _ in 0..12 {
+            clock.refused(now, PACE, None, false);
+        }
+        // Long after, with the host still down.
+        let now = now + 2 * MAX_BACKOFF;
+        for times in [1, 2, 4, 8] {
+            clock.refused(now, PACE, None, true);
+            assert_eq!(clock.next_idle, now + times * IDLE_PAUSE);
+            assert_eq!(clock.take(now, PACE, false), Err(now + SECOND));
+        }
+        for _ in 0..40 {
+            clock.refused(now, PACE, None, true);
+        }
+        assert_eq!(clock.next_idle, now + MAX_IDLE_PAUSE);
+        // The host's own word, which holds for everybody.
+        let asked = 2 * MAX_IDLE_PAUSE;
+        clock.refused(now, PACE, Some(asked), true);
+        assert_eq!(clock.take(now, PACE, true), Err(now + asked));
     }
 
     #[test]
     fn a_refusal_sent_as_an_answer_doubles_the_pause_too() {
         let now = Instant::now();
-        let mut clock = clock(now);
+        let mut clock = Clock::new(now, PACE);
         for pause in [2, 4, 8] {
             clock.answered();
-            clock.refused_after_all(now, SECOND);
+            clock.refused_after_all(now, PACE, false);
             assert_eq!(clock.next, now + pause * SECOND);
         }
     }
@@ -431,8 +640,8 @@ mod tests {
     #[test]
     fn retry_after_is_honoured_over_the_backoff() {
         let now = Instant::now();
-        let mut clock = clock(now);
-        clock.refused(now, SECOND, Some(90 * SECOND));
+        let mut clock = Clock::new(now, PACE);
+        clock.refused(now, PACE, Some(90 * SECOND), false);
         assert_eq!(clock.next, now + 90 * SECOND);
     }
 
@@ -456,7 +665,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_host_without_a_policy_is_never_contacted() {
-        let net = Net::new().unwrap();
+        let net = Net::new(0).unwrap();
         let answer = net.get::<serde_json::Value>("example.com", "/", &[]).await;
         assert!(matches!(answer, Err(FetchError::Rejected { .. })));
     }

@@ -21,15 +21,18 @@ use crate::sources::{Source, Subject};
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_revisions.sql"),
+    include_str!("../migrations/0003_idle_work.sql"),
+    include_str!("../migrations/0004_generations.sql"),
 ];
 /// Idle connections kept for reuse; a burst past it opens and drops extras.
 const KEEP_IDLE: usize = 8;
 
 /// The queue that turns names into entities; its jobs name refs.
 pub const RESOLVE: &str = "resolve";
-/// The `expires_at` of an answer to be replaced as soon as it can be: from an
-/// earlier revision of its source, or one a caller asked to have refreshed.
-/// Until then it is served as incomplete.
+/// The `expires_at` of an answer to be replaced as soon as it can be: one a
+/// caller asked to have refreshed, or as [`entity`] and [`reference`] read it,
+/// from an earlier revision of its source. Until then it is served as
+/// incomplete.
 pub const SUPERSEDED: i64 = 0;
 /// How old an answer has to be for a caller to have it refreshed.
 const REFRESHABLE_AFTER: i64 = 10 * 60 * SECOND;
@@ -55,6 +58,14 @@ const FAILED_FOR: i64 = DAY / 4;
 /// sooner than a presence.
 const MISSING_FOR: i64 = 14 * DAY;
 const RESOLVED_FOR: i64 = 90 * DAY;
+
+/// The `asked_at` of a record that idle work found, which makes it the first to
+/// be dropped.
+const UNASKED: i64 = 0;
+/// Idle work is for what somebody has asked about this lately.
+const WANTED_FOR: i64 = 90 * DAY;
+/// Before an artist's records are listed again.
+const LISTED_FOR: i64 = 90 * DAY;
 
 #[derive(Clone)]
 pub struct Db(Arc<Pool>);
@@ -212,7 +223,9 @@ const ENTITY_BY_MBID: &str = "SELECT id, name, mbid, asked_at, kind FROM entitie
     (SELECT coalesce(merged_into, id) FROM entities WHERE kind = ?1 AND mbid = ?2)";
 const ENTITY_BY_ID: &str = "SELECT id, name, mbid, asked_at, kind FROM entities WHERE id =
     (SELECT coalesce(merged_into, id) FROM entities WHERE id = ?1)";
-const FACTS: &str = "SELECT source, outcome, body, expires_at FROM facts WHERE entity_id = ?1";
+const FACTS: &str = "SELECT f.source, f.outcome, f.body,
+        CASE WHEN f.generation < r.generation THEN ?2 ELSE f.expires_at END
+    FROM facts f LEFT JOIN revisions r ON r.source = f.source WHERE f.entity_id = ?1";
 const ENTITY_JOBS: &str = "SELECT source, priority FROM jobs WHERE target = ?1 AND source <> ?2";
 
 pub fn entity(conn: &Connection, kind: Kind, mbid: &str) -> Result<Option<Entity>> {
@@ -254,7 +267,7 @@ fn head(row: &Row<'_>) -> Result<Entity> {
 fn filled(conn: &Connection, mut entity: Entity) -> Result<Entity> {
     entity.facts = conn
         .prepare_cached(FACTS)?
-        .query_map([entity.id], |r| {
+        .query_map([entity.id, SUPERSEDED], |r| {
             Ok(Fact {
                 source: r.get(0)?,
                 outcome: Outcome::read(&r.get::<_, String>(1)?),
@@ -283,13 +296,14 @@ pub struct Ref {
     pub job: Option<i64>,
 }
 
-const REF: &str = "SELECT r.id, r.outcome, r.entity_id, r.candidates, r.expires_at, r.asked_at,
-        (SELECT priority FROM jobs WHERE source = ?2 AND target = r.id)
-    FROM refs r WHERE r.key = ?1";
+const REF: &str = "SELECT r.id, r.outcome, r.entity_id, r.candidates,
+        CASE WHEN r.generation < v.generation THEN ?3 ELSE r.expires_at END,
+        r.asked_at, (SELECT priority FROM jobs WHERE source = ?2 AND target = r.id)
+    FROM refs r LEFT JOIN revisions v ON v.source = ?2 WHERE r.key = ?1";
 
 pub fn reference(conn: &Connection, key: &str) -> Result<Option<Ref>> {
     conn.prepare_cached(REF)?
-        .query_row(params![key, RESOLVE], |r| {
+        .query_row(params![key, RESOLVE, SUPERSEDED], |r| {
             Ok(Ref {
                 id: r.get(0)?,
                 outcome: r.get::<_, Option<String>>(1)?.map(|o| Outcome::read(&o)),
@@ -321,24 +335,22 @@ pub fn revise(tx: &Transaction<'_>, sources: &[Arc<dyn Source>], resolver: i64) 
         if held == revision {
             continue;
         }
-        if held < revision && source == RESOLVE {
-            tx.execute("UPDATE refs SET expires_at = ?1", [SUPERSEDED])?;
-        } else if held < revision {
-            let affected = sources
-                .iter()
-                .filter(|s| s.name() == source || s.needs().contains(&source));
-            for affected in affected {
-                tx.execute(
-                    "UPDATE facts SET expires_at = ?2 WHERE source = ?1",
-                    params![affected.name(), SUPERSEDED],
-                )?;
-            }
-        }
         tx.execute(
             "INSERT INTO revisions (source, revision) VALUES (?1, ?2)
              ON CONFLICT (source) DO UPDATE SET revision = excluded.revision",
             params![source, revision],
         )?;
+        if held > revision {
+            continue;
+        }
+        let needing = sources.iter().filter(|s| s.needs().contains(&source));
+        for affected in needing.map(|s| s.name()).chain([source]) {
+            tx.execute(
+                "INSERT INTO revisions (source, revision, generation) VALUES (?1, 1, 1)
+                 ON CONFLICT (source) DO UPDATE SET generation = generation + 1",
+                [affected],
+            )?;
+        }
     }
     Ok(())
 }
@@ -377,7 +389,8 @@ pub struct Limits {
 
 const INSERT_ENTITY: &str =
     "INSERT INTO entities (kind, mbid, name, asked_at) VALUES (?1, ?2, ?3, ?4)
-     ON CONFLICT (kind, mbid) DO UPDATE SET name = coalesce(excluded.name, name)
+     ON CONFLICT (kind, mbid) DO UPDATE SET name = coalesce(excluded.name, name),
+         asked_at = max(asked_at, excluded.asked_at)
      RETURNING id";
 const INSERT_REF: &str = "INSERT INTO refs (key, query, asked_at) VALUES (?1, ?2, ?3)
      ON CONFLICT (key) DO UPDATE SET asked_at = excluded.asked_at
@@ -534,31 +547,44 @@ pub fn next_subjects(
     conn: &Connection,
     source: &dyn Source,
     now: i64,
-) -> Result<Vec<Job<Subject>>> {
-    let needs = source.needs();
-    debug_assert!(needs.len() <= 2, "NEXT has room for two");
-    let need = |i: usize| needs.get(i).copied().unwrap_or("");
-    let targets: Vec<(i64, i64)> = conn
+) -> Result<Vec<(i64, Subject)>> {
+    let [first, second] = needs(source);
+    let targets: Vec<i64> = conn
         .prepare_cached(NEXT)?
         .query_map(
-            params![source.name(), now, need(0), need(1), source.batch() as i64],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            params![source.name(), now, first, second, source.batch() as i64],
+            |r| r.get(0),
         )?
         .collect::<Result<_>>()?;
-    let mut jobs = Vec::with_capacity(targets.len());
-    for (target, priority) in targets {
+    subjects(conn, source, &targets)
+}
+
+/// The sources one needs, with '' for a place unused.
+fn needs(source: &dyn Source) -> [&'static str; 2] {
+    let needs = source.needs();
+    debug_assert!(needs.len() <= 2, "the queries have room for two");
+    [0, 1].map(|i| needs.get(i).copied().unwrap_or(""))
+}
+
+/// What to ask a source about each of these, but for any evicted meanwhile.
+fn subjects(
+    conn: &Connection,
+    source: &dyn Source,
+    targets: &[i64],
+) -> Result<Vec<(i64, Subject)>> {
+    let mut subjects = Vec::with_capacity(targets.len());
+    for &target in targets {
         let kind_and_mbid = conn
             .prepare_cached("SELECT kind, mbid FROM entities WHERE id = ?1")?
             .query_row([target], |r| Ok((kind(r, 0)?, r.get(1)?)))
             .optional()?;
-        // Evicting an entity takes its jobs with it.
         let Some((kind, mbid)) = kind_and_mbid else {
             continue;
         };
         // Wikidata's ids are checked by people more than MusicBrainz's links,
         // so the last source named is preferred.
         let mut ids = Ids::default();
-        for need in needs.iter().rev() {
+        for need in source.needs().iter().rev() {
             let found: Option<Found> = conn
                 .prepare_cached("SELECT body FROM facts WHERE entity_id = ?1 AND source = ?2")?
                 .query_row(params![target, need], |r| json(r, 0))
@@ -566,13 +592,173 @@ pub fn next_subjects(
                 .flatten();
             ids = ids.or(found.unwrap_or_default().ids);
         }
-        jobs.push(Job {
-            target,
-            priority,
-            subject: Subject { kind, mbid, ids },
-        });
+        subjects.push((target, Subject { kind, mbid, ids }));
     }
-    Ok(jobs)
+    Ok(subjects)
+}
+
+/// Whether any of these sources has a job, due or not.
+pub fn queued(conn: &Connection, sources: &[&str]) -> Result<bool> {
+    let mut any = conn.prepare_cached("SELECT 1 FROM jobs WHERE source = ?1 LIMIT 1")?;
+    for source in sources {
+        if any.exists([source])? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Entities a source has no valid answer about, though those it needs do. One
+/// is valid that has yet to expire and is of generation ?10, or where ?13 says
+/// so, any but a failure that has expired. The planner would rather sort the
+/// whole table, and read each answer to its end.
+const UNANSWERED: &str = "SELECT e.id FROM entities e INDEXED BY entities_asked
+    WHERE e.asked_at BETWEEN ?1 AND ?2 AND e.merged_into IS NULL AND e.kind IN (?3, ?4)
+      AND NOT EXISTS (SELECT 1 FROM facts f INDEXED BY facts_validity
+          WHERE f.entity_id = e.id AND f.source = ?5 AND f.generation >= ?10
+              AND (f.expires_at > ?6 OR (?13 AND f.outcome <> 'failed')))
+      AND (?7 = '' OR EXISTS (SELECT 1 FROM facts f INDEXED BY facts_validity
+          WHERE f.entity_id = e.id AND f.source = ?7 AND f.generation >= ?11
+              AND (f.expires_at > ?6 OR (?13 AND f.outcome <> 'failed'))))
+      AND (?8 = '' OR EXISTS (SELECT 1 FROM facts f INDEXED BY facts_validity
+          WHERE f.entity_id = e.id AND f.source = ?8 AND f.generation >= ?12
+              AND (f.expires_at > ?6 OR (?13 AND f.outcome <> 'failed'))))
+    ORDER BY e.asked_at DESC LIMIT ?9";
+
+/// Up to `limit` entities for a source to improve while nobody asks, but for
+/// `except`: those asked about lately whose answer is out of date or absent, the
+/// latest first, and once there are none, records nobody has asked for that it
+/// has never been asked about.
+pub fn unanswered(
+    conn: &Connection,
+    source: &dyn Source,
+    except: &[i64],
+    limit: usize,
+    now: i64,
+) -> Result<Vec<i64>> {
+    let [first, second] = needs(source);
+    let kinds = source.kinds();
+    let (Some(kind), Some(other)) = (kinds.first(), kinds.last()) else {
+        return Ok(Vec::new());
+    };
+    let generation = |source: &str| -> Result<i64> {
+        let generation = conn
+            .prepare_cached("SELECT generation FROM revisions WHERE source = ?1")?
+            .query_row([source], |r| r.get(0))
+            .optional()?;
+        Ok(generation.unwrap_or(0))
+    };
+    let current = [
+        generation(source.name())?,
+        generation(first)?,
+        generation(second)?,
+    ];
+    let mut query = conn.prepare_cached(UNANSWERED)?;
+    let wanted = (now - WANTED_FOR, i64::MAX, current, false);
+    // Any answer about one of these does until somebody asks.
+    let unasked = (UNASKED, UNASKED, [0; 3], true);
+    for (from, to, generations, any) in [wanted, unasked] {
+        let mut found: Vec<i64> = query
+            .query_map(
+                params![
+                    from,
+                    to,
+                    kind.as_str(),
+                    other.as_str(),
+                    source.name(),
+                    now,
+                    first,
+                    second,
+                    i64::try_from(limit + except.len()).unwrap_or(i64::MAX),
+                    generations[0],
+                    generations[1],
+                    generations[2],
+                    any
+                ],
+                |r| r.get(0),
+            )?
+            .collect::<Result<_>>()?;
+        found.retain(|target| !except.contains(target));
+        found.truncate(limit);
+        if !found.is_empty() {
+            return Ok(found);
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// What to ask a source about those of these it has not answered about since.
+pub fn still_unanswered(
+    conn: &Connection,
+    source: &dyn Source,
+    targets: &[i64],
+    since: i64,
+) -> Result<Vec<(i64, Subject)>> {
+    let mut answered = conn.prepare_cached(
+        "SELECT 1 FROM facts WHERE entity_id = ?1 AND source = ?2 AND fetched_at >= ?3",
+    )?;
+    let mut left = Vec::with_capacity(targets.len());
+    for target in targets {
+        if !answered.exists(params![target, source.name(), since])? {
+            left.push(*target);
+        }
+    }
+    subjects(conn, source, &left)
+}
+
+/// Room left for records that nobody has asked for, which stop short of a full
+/// table so that they never make anything give way.
+fn room(conn: &Connection, limits: Limits) -> Result<usize> {
+    let held: i64 = conn
+        .prepare_cached("SELECT count(*) FROM entities")?
+        .query_row([], |r| r.get(0))?;
+    Ok(usize::try_from(limits.entities * 9 / 10 - held).unwrap_or(0))
+}
+
+/// The artist asked about latest whose other records are to be listed, unless
+/// there is no room for them.
+pub fn next_unlisted(
+    conn: &Connection,
+    except: &[i64],
+    limits: Limits,
+    now: i64,
+) -> Result<Option<(i64, String)>> {
+    if room(conn, limits)? == 0 {
+        return Ok(None);
+    }
+    let mut query = conn.prepare_cached(
+        "SELECT id, mbid FROM entities INDEXED BY entities_asked
+         WHERE asked_at > ?1 AND kind = 'artist' AND merged_into IS NULL AND records_due <= ?2
+         ORDER BY asked_at DESC",
+    )?;
+    let mut rows = query.query_map([now - WANTED_FOR, now], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    rows.find(|row| {
+        row.as_ref()
+            .map_or(true, |(id, _): &(i64, String)| !except.contains(id))
+    })
+    .transpose()
+}
+
+/// Adds the records an artist was found to have, as ones nobody has asked for.
+/// `None` where they could not be read, to be tried again as any failure is.
+pub fn listed(
+    tx: &Transaction<'_>,
+    artist: i64,
+    records: Option<&[Candidate]>,
+    limits: Limits,
+    now: i64,
+) -> Result<()> {
+    let mut add = tx.prepare_cached(
+        "INSERT INTO entities (kind, mbid, name, asked_at) VALUES ('album', ?1, ?2, ?3)
+         ON CONFLICT DO NOTHING",
+    )?;
+    for record in records.unwrap_or_default().iter().take(room(tx, limits)?) {
+        add.execute(params![record.mbid, record.name, UNASKED])?;
+    }
+    let due = now + records.map_or(FAILED_FOR, |_| spread(LISTED_FOR));
+    tx.prepare_cached("UPDATE entities SET records_due = ?2 WHERE id = ?1")?
+        .execute([artist, due])?;
+    Ok(())
 }
 
 pub fn next_query(conn: &Connection, now: i64) -> Result<Option<Job<Query>>> {
@@ -612,10 +798,14 @@ pub fn depths(conn: &Connection, priority: i64) -> Result<Vec<(String, u32)>> {
 
 const DONE: &str = "DELETE FROM jobs WHERE source = ?1 AND target = ?2";
 /// Nothing is stored for an entity evicted while it was being asked about.
-const ANSWER: &str = "INSERT INTO facts (entity_id, source, outcome, body, fetched_at, expires_at)
-    SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE EXISTS (SELECT 1 FROM entities WHERE id = ?1)
+const ANSWER: &str = "INSERT INTO facts
+        (entity_id, source, outcome, body, fetched_at, expires_at, generation)
+    SELECT ?1, ?2, ?3, ?4, ?5, ?6,
+        coalesce((SELECT generation FROM revisions WHERE source = ?2), 0)
+    WHERE EXISTS (SELECT 1 FROM entities WHERE id = ?1)
     ON CONFLICT (entity_id, source) DO UPDATE SET outcome = excluded.outcome,
-        body = excluded.body, fetched_at = excluded.fetched_at, expires_at = excluded.expires_at";
+        body = excluded.body, fetched_at = excluded.fetched_at,
+        expires_at = excluded.expires_at, generation = excluded.generation";
 
 /// When a source this one needs is to be tried again, if it could not be asked.
 const NEED_FAILED: &str = "SELECT max(expires_at) FROM facts
@@ -631,11 +821,10 @@ pub fn answer(
 ) -> Result<()> {
     if found.is_none() {
         // It was not told where to look, so finding nothing means nothing.
-        let needs = source.needs();
-        let need = |i: usize| needs.get(i).copied().unwrap_or("");
+        let [first, second] = needs(source);
         let until: Option<i64> = tx
             .prepare_cached(NEED_FAILED)?
-            .query_row(params![target, need(0), need(1)], |r| r.get(0))?;
+            .query_row(params![target, first, second], |r| r.get(0))?;
         if let Some(until) = until {
             return give_up(tx, source.name(), target, now, until);
         }
@@ -661,7 +850,9 @@ pub fn answer(
 }
 
 /// Moves an entity to the id MusicBrainz merged its own into. Every source is
-/// asked again with that, since few of them know an id that was given up.
+/// asked again with that, since few of them know an id that was given up. With
+/// nobody waiting that is left to idle work: nothing is queued, the entity is as
+/// lately asked for as it was, and what was said of the old id stands in.
 pub fn merged(
     tx: &Transaction<'_>,
     target: i64,
@@ -670,16 +861,35 @@ pub fn merged(
     limits: Limits,
     now: i64,
 ) -> Result<()> {
-    let old: Option<(Kind, Option<i64>)> = tx
+    let old: Option<(Kind, i64, Option<i64>)> = tx
         .prepare_cached(
-            "SELECT kind, (SELECT min(priority) FROM jobs WHERE target = ?1 AND source <> ?2)
+            "SELECT kind, asked_at,
+                 (SELECT min(priority) FROM jobs WHERE target = ?1 AND source <> ?2)
              FROM entities WHERE id = ?1",
         )?
-        .query_row(params![target, RESOLVE], |r| Ok((kind(r, 0)?, r.get(1)?)))
+        .query_row(params![target, RESOLVE], |r| {
+            Ok((kind(r, 0)?, r.get(1)?, r.get(2)?))
+        })
         .optional()?;
-    if let Some((kind, priority)) = old {
-        let priority = priority.unwrap_or(BACKGROUND);
-        let id = add_entity(tx, kind, current, None, sources, priority, limits, now)?;
+    if let Some((kind, asked_at, priority)) = old {
+        let id = if let Some(priority) = priority {
+            add_entity(tx, kind, current, None, sources, priority, limits, now)?
+        } else {
+            let name: Option<&str> = None;
+            let id = tx
+                .prepare_cached(INSERT_ENTITY)?
+                .query_row(params![kind.as_str(), current, name, asked_at], |r| {
+                    r.get(0)
+                })?;
+            tx.prepare_cached(
+                "INSERT OR IGNORE INTO facts
+                     (entity_id, source, outcome, body, fetched_at, expires_at, generation)
+                 SELECT ?2, source, outcome, body, fetched_at, ?3, generation
+                 FROM facts WHERE entity_id = ?1",
+            )?
+            .execute(params![target, id, SUPERSEDED])?;
+            id
+        };
         tx.prepare_cached("UPDATE entities SET merged_into = NULL WHERE id = ?1")?
             .execute([id])?;
         tx.prepare_cached(
@@ -701,12 +911,16 @@ fn spread(duration: i64) -> i64 {
 
 /// Keeps an answer already held: stale data beats none. `fetched_at` is still
 /// when it was last asked for.
-const GIVE_UP: &str = "INSERT INTO facts (entity_id, source, outcome, body, fetched_at, expires_at)
-    SELECT ?1, ?2, 'failed', NULL, ?3, ?4 WHERE EXISTS (SELECT 1 FROM entities WHERE id = ?1)
+const GIVE_UP: &str = "INSERT INTO facts
+        (entity_id, source, outcome, body, fetched_at, expires_at, generation)
+    SELECT ?1, ?2, 'failed', NULL, ?3, ?4,
+        coalesce((SELECT generation FROM revisions WHERE source = ?2), 0)
+    WHERE EXISTS (SELECT 1 FROM entities WHERE id = ?1)
     ON CONFLICT (entity_id, source) DO UPDATE SET fetched_at = excluded.fetched_at,
-        expires_at = excluded.expires_at";
+        expires_at = excluded.expires_at, generation = excluded.generation";
 const GIVE_UP_REF: &str = "UPDATE refs SET outcome = coalesce(outcome, 'failed'), expires_at = ?2,
-        resolved_at = ?3
+        resolved_at = ?3,
+        generation = coalesce((SELECT generation FROM revisions WHERE source = ?4), 0)
     WHERE id = ?1";
 
 /// Puts a job that failed off until later, or gives up on it for some hours.
@@ -739,7 +953,7 @@ pub fn failed(
 fn give_up(tx: &Transaction<'_>, source: &str, target: i64, now: i64, until: i64) -> Result<()> {
     if source == RESOLVE {
         tx.prepare_cached(GIVE_UP_REF)?
-            .execute([target, until, now])?;
+            .execute(params![target, until, now, RESOLVE])?;
     } else {
         tx.prepare_cached(GIVE_UP)?
             .execute(params![target, source, now, until])?;
@@ -783,7 +997,8 @@ pub fn resolved(
     };
     tx.prepare_cached(
         "UPDATE refs SET outcome = ?2, entity_id = ?3, candidates = ?4, expires_at = ?5,
-             resolved_at = ?6
+             resolved_at = ?6,
+             generation = coalesce((SELECT generation FROM revisions WHERE source = ?7), 0)
          WHERE id = ?1",
     )?
     .execute(params![
@@ -792,7 +1007,8 @@ pub fn resolved(
         entity_id,
         candidates,
         now + spread(valid_for),
-        now
+        now,
+        RESOLVE
     ])?;
     tx.prepare_cached(DONE)?
         .execute(params![RESOLVE, job.target])?;
@@ -854,7 +1070,7 @@ mod tests {
             next_subjects(&self.conn, &*self.source(source), now)
                 .unwrap()
                 .into_iter()
-                .map(|j| j.subject.mbid)
+                .map(|(_, subject)| subject.mbid)
                 .collect()
         }
 
@@ -895,7 +1111,8 @@ mod tests {
         revise(&mut test);
         assert_eq!(expiry(&test, "theaudiodb"), SUPERSEDED);
         assert_ne!(expiry(&test, "listenbrainz"), SUPERSEDED);
-        test.answer("theaudiodb", None, 2);
+        // By a clock since put back, which says nothing about the revision.
+        test.answer("theaudiodb", None, 0);
         revise(&mut test);
         assert_ne!(expiry(&test, "theaudiodb"), SUPERSEDED);
     }
@@ -955,6 +1172,32 @@ mod tests {
     }
 
     #[test]
+    fn a_later_resolver_doubts_the_names_looked_up_before_it() {
+        let mut test = Test::new();
+        let query = Query::Artist {
+            name: "Low".into(),
+            albums: Vec::new(),
+        };
+        let tx = write(&mut test.conn).unwrap();
+        let work = [Work::NewRef(query.clone())];
+        queue(&tx, &work, &test.sources, INTERACTIVE, LIMITS, 1).unwrap();
+        let look_up = || {
+            let id = reference(&tx, &query.key()).unwrap().unwrap().id;
+            push(&tx, RESOLVE, id, INTERACTIVE, 1).unwrap();
+            let job = next_query(&tx, 1).unwrap().unwrap();
+            resolved(&tx, &job, &Resolution::Missing, &[], LIMITS, 1).unwrap();
+        };
+        let expiry = || reference(&tx, &query.key()).unwrap().unwrap().expires_at;
+        look_up();
+        revise(&tx, &[], 1).unwrap();
+        assert_ne!(expiry(), SUPERSEDED);
+        revise(&tx, &[], 2).unwrap();
+        assert_eq!(expiry(), SUPERSEDED);
+        look_up();
+        assert_ne!(expiry(), SUPERSEDED);
+    }
+
+    #[test]
     fn a_newer_schema_is_refused() {
         let mut test = Test::new();
         test.conn.pragma_update(None, "user_version", 99).unwrap();
@@ -1001,8 +1244,8 @@ mod tests {
             "Wikidata has not answered"
         );
         test.answer("wikidata", found("399"), 1);
-        let jobs = next_subjects(&test.conn, &*test.source("deezer"), 1).unwrap();
-        assert_eq!(jobs[0].subject.ids.deezer.as_deref(), Some("399"));
+        let subjects = next_subjects(&test.conn, &*test.source("deezer"), 1).unwrap();
+        assert_eq!(subjects[0].1.ids.deezer.as_deref(), Some("399"));
     }
 
     #[test]
@@ -1128,6 +1371,212 @@ mod tests {
             assert_eq!(held.mbid, RADIOHEAD);
         }
         assert_eq!(test.next("wikidata", 2), [RADIOHEAD]);
+    }
+
+    /// Long enough after nought for that to be long ago.
+    const NOW: i64 = 1000 * DAY;
+
+    fn asked_at(test: &Test, mbid: &str) -> i64 {
+        let sql = "SELECT asked_at FROM entities WHERE mbid = ?1";
+        test.conn.query_row(sql, [mbid], |r| r.get(0)).unwrap()
+    }
+
+    impl Test {
+        /// Asked for so long ago, with nothing queued.
+        fn held(&mut self, kind: Kind, mbid: &str, ago: i64) -> i64 {
+            self.ask(kind, mbid, BACKGROUND, LIMITS, NOW - ago);
+            self.conn.execute("DELETE FROM jobs", []).unwrap();
+            let held = entity(&self.conn, kind, mbid).unwrap();
+            held.expect("asked for").id
+        }
+
+        fn says(&mut self, source: &str, target: i64, expires_at: i64) {
+            self.reports(source, target, Outcome::Missing, expires_at);
+        }
+
+        fn reports(&mut self, source: &str, target: i64, outcome: Outcome, expires_at: i64) {
+            let sql = "INSERT OR REPLACE INTO facts
+                (entity_id, source, outcome, fetched_at, expires_at) VALUES (?1, ?2, ?3, 0, ?4)";
+            let params = params![target, source, outcome.as_str(), expires_at];
+            self.conn.execute(sql, params).unwrap();
+        }
+
+        fn unanswered(&self, source: &str) -> Vec<i64> {
+            self.unanswered_except(source, &[])
+        }
+
+        fn unanswered_except(&self, source: &str, except: &[i64]) -> Vec<i64> {
+            unanswered(&self.conn, &*self.source(source), except, 2, NOW).unwrap()
+        }
+
+        fn list(&mut self, artist: i64, records: Option<&[&str]>, limits: Limits) {
+            let records: Option<Vec<Candidate>> = records.map(|records| {
+                let candidate = |mbid: &&str| Candidate {
+                    mbid: mbid.to_string(),
+                    name: mbid.to_string(),
+                    disambiguation: None,
+                };
+                records.iter().map(candidate).collect()
+            });
+            let tx = write(&mut self.conn).unwrap();
+            listed(&tx, artist, records.as_deref(), limits, NOW).unwrap();
+            tx.commit().unwrap();
+        }
+    }
+
+    #[test]
+    fn idle_work_begins_with_what_was_asked_for_last_and_is_out_of_date() {
+        let mut test = Test::new();
+        let expired = test.held(Kind::Artist, "expired", 3 * DAY);
+        let superseded = test.held(Kind::Artist, "superseded", DAY);
+        let absent = test.held(Kind::Album, "absent", 2 * DAY);
+        let fresh = test.held(Kind::Artist, "fresh", DAY);
+        let forgotten = test.held(Kind::Artist, "forgotten", WANTED_FOR + DAY);
+        test.says("wikidata", expired, NOW - 1);
+        test.says("wikidata", superseded, SUPERSEDED);
+        test.says("wikidata", fresh, NOW + 1);
+        test.says("wikidata", forgotten, SUPERSEDED);
+        assert_eq!(test.unanswered("wikidata"), [superseded, absent]);
+        assert_eq!(
+            test.unanswered_except("wikidata", &[superseded]),
+            [absent, expired]
+        );
+        // It is asked about artists alone, and has answered about none.
+        assert_eq!(
+            test.unanswered_except("listenbrainz", &[fresh]),
+            [superseded, expired]
+        );
+        assert_eq!(
+            test.unanswered("wikipedia"),
+            [fresh],
+            "it needs what Wikidata says"
+        );
+    }
+
+    #[test]
+    fn idle_work_replaces_what_an_earlier_revision_said() {
+        let mut test = Test::new();
+        let artist = test.held(Kind::Artist, RADIOHEAD, DAY);
+        for source in ["wikidata", "wikipedia"] {
+            test.says(source, artist, NOW + 1);
+        }
+        assert!(test.unanswered("wikipedia").is_empty());
+        let mut sources = registry(None);
+        sources.retain(|s| s.name() != "wikidata");
+        sources.push(Arc::new(Wikidata(99)));
+        let tx = write(&mut test.conn).unwrap();
+        revise(&tx, &sources, 1).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(test.unanswered("wikidata"), [artist]);
+        assert!(
+            test.unanswered("wikipedia").is_empty(),
+            "what it needs is out of date too"
+        );
+        test.answer("wikidata", None, NOW);
+        assert_eq!(test.unanswered("wikipedia"), [artist]);
+    }
+
+    #[test]
+    fn records_nobody_asked_for_come_last_and_are_asked_about_once() {
+        let mut test = Test::new();
+        let artist = test.held(Kind::Artist, RADIOHEAD, DAY);
+        test.list(artist, Some(&["one", "two"]), LIMITS);
+        assert_eq!(test.unanswered("musicbrainz"), [artist]);
+        let records = test.unanswered_except("musicbrainz", &[artist]);
+        assert_eq!(records.len(), 2);
+        test.says("musicbrainz", artist, NOW + 1);
+        assert_eq!(test.unanswered("musicbrainz"), records);
+        test.says("musicbrainz", records[0], SUPERSEDED);
+        assert_eq!(test.unanswered("musicbrainz"), records[1..]);
+        // But for a failure, which says nothing, and so is tried again.
+        test.reports("musicbrainz", records[1], Outcome::Failed, NOW + 1);
+        assert!(test.unanswered("musicbrainz").is_empty());
+        test.reports("musicbrainz", records[1], Outcome::Failed, NOW);
+        assert_eq!(test.unanswered("musicbrainz"), records[1..]);
+    }
+
+    #[test]
+    fn what_was_answered_since_it_was_chosen_is_not_asked_again() {
+        let mut test = Test::new();
+        let [one, two] = ["one", "two"].map(|mbid| test.held(Kind::Artist, mbid, DAY));
+        let source = test.source("listenbrainz");
+        let tx = write(&mut test.conn).unwrap();
+        answer(&tx, &*source, one, None, NOW).unwrap();
+        tx.commit().unwrap();
+        let left = still_unanswered(&test.conn, &*source, &[one, two, 99], NOW).unwrap();
+        let left: Vec<i64> = left.into_iter().map(|(target, _)| target).collect();
+        assert_eq!(left, [two]);
+    }
+
+    #[test]
+    fn an_artists_records_are_listed_once_and_again_after_a_failure() {
+        let mut test = Test::new();
+        let first = test.held(Kind::Artist, "first", DAY);
+        let second = test.held(Kind::Artist, "second", 2 * DAY);
+        test.held(Kind::Album, "album", 0);
+        test.held(Kind::Artist, "forgotten", WANTED_FOR + DAY);
+        let next = |test: &Test, except: &[i64], now| {
+            let next = next_unlisted(&test.conn, except, LIMITS, now).unwrap();
+            next.map(|(artist, _)| artist)
+        };
+        assert_eq!(next(&test, &[], NOW), Some(first));
+        assert_eq!(next(&test, &[first], NOW), Some(second));
+        test.list(first, Some(&[]), LIMITS);
+        test.list(second, None, LIMITS);
+        assert_eq!(next(&test, &[], NOW), None);
+        assert_eq!(next(&test, &[], NOW + FAILED_FOR), Some(second));
+    }
+
+    #[test]
+    fn records_nobody_asked_for_never_make_others_give_way() {
+        let mut test = Test::new();
+        let limits = Limits {
+            entities: 10,
+            refs: 10,
+        };
+        let artist = test.held(Kind::Artist, RADIOHEAD, DAY);
+        let found: Vec<String> = (0..20).map(|n| format!("found {n}")).collect();
+        let found: Vec<&str> = found.iter().map(String::as_str).collect();
+        test.list(artist, Some(&found), limits);
+        let count =
+            |test: &Test, sql: &str| -> i64 { test.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count(&test, "SELECT count(*) FROM entities"), 9);
+        let next = next_unlisted(&test.conn, &[], limits, NOW + LISTED_FOR).unwrap();
+        assert!(next.is_none(), "there is no room for more");
+        // They are what makes way, before the artist asked for long ago.
+        for n in 0..9 {
+            let new = format!("new {n}");
+            test.ask(Kind::Album, &new, BACKGROUND, limits, NOW + n);
+        }
+        let unasked = "SELECT count(*) FROM entities WHERE asked_at = 0";
+        assert_eq!(count(&test, unasked), 0);
+        assert_eq!(asked_at(&test, RADIOHEAD), NOW - DAY);
+    }
+
+    #[test]
+    fn a_record_found_first_counts_as_asked_for_once_a_name_leads_to_it() {
+        let mut test = Test::new();
+        let artist = test.held(Kind::Artist, RADIOHEAD, DAY);
+        test.list(artist, Some(&["record"]), LIMITS);
+        test.ask(Kind::Album, "record", INTERACTIVE, LIMITS, NOW);
+        assert_eq!(asked_at(&test, "record"), NOW);
+    }
+
+    #[test]
+    fn an_id_found_merged_with_nobody_waiting_keeps_its_place_and_its_answers() {
+        let mut test = Test::new();
+        let old = test.held(Kind::Artist, "old", DAY);
+        test.says("wikidata", old, NOW + 1);
+        let tx = write(&mut test.conn).unwrap();
+        merged(&tx, old, RADIOHEAD, &test.sources, LIMITS, NOW).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(asked_at(&test, RADIOHEAD), NOW - DAY);
+        let held = entity(&test.conn, Kind::Artist, "old").unwrap().unwrap();
+        assert_eq!(held.mbid, RADIOHEAD);
+        assert!(held.jobs.is_empty());
+        assert_eq!(held.facts.len(), 1);
+        assert_eq!(held.facts[0].expires_at, SUPERSEDED);
+        assert_eq!(test.unanswered("wikidata"), [held.id]);
     }
 
     #[test]
