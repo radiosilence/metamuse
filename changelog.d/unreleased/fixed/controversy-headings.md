@@ -1,0 +1,1 @@
+- **Controversies under other headings are found.** Sections such as "Legal issues", "Abuse allegations" and "Antisemitism" count, where only a heading containing "controversy" did.

@@ -9,6 +9,21 @@ use crate::net::Net;
 
 const HOST: &str = "en.wikipedia.org";
 const NAME: &str = "Wikipedia";
+/// What a heading about a controversy says, in lower case. Only words that
+/// mean one: "Politics" and "Public image" may be about anything.
+const CONTROVERSIES: [&str; 11] = [
+    "controvers",
+    "allegation",
+    "accusation",
+    "antisemit",
+    "racist",
+    "assault",
+    "misconduct",
+    "scandal",
+    "lawsuit",
+    "legal issues",
+    "legal problems",
+];
 
 pub struct Wikipedia;
 
@@ -74,7 +89,8 @@ fn article(extract: &str, source: &str, url: Option<&str>, revised: Option<&str>
     let mut controversies = Vec::new();
     let mut included = 0;
     for (i, section) in sections.iter().enumerate() {
-        if i < included || !section.heading.to_lowercase().contains("controvers") {
+        let heading = section.heading.to_lowercase();
+        if i < included || !CONTROVERSIES.iter().any(|word| heading.contains(word)) {
             continue;
         }
         // The section's own text, then that of the sections inside it.
@@ -163,6 +179,15 @@ mod tests {
             "An English band.\nThey formed in 1985."
         );
         assert_eq!(found.texts[0].licence.as_deref(), Some("CC BY-SA 4.0"));
+    }
+
+    #[test]
+    fn a_controversy_need_not_be_called_one() {
+        let source = "A rapper.\n== Public image ==\nTall.\n=== Antisemitism ===\nHe said it.\n== Politics ==\nHe ran.\n== Legal issues ==\nHe was sued.";
+        let url = "https://en.wikipedia.org/wiki/X";
+        let found = article(source, "", Some(url), None).expect("an article");
+        let headings: Vec<_> = found.controversies.iter().map(|c| &c.heading).collect();
+        assert_eq!(headings, ["Antisemitism", "Legal issues"]);
     }
 
     #[test]

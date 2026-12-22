@@ -1,0 +1,1 @@
+- **Fewer pictures that are not of the artist.** Sheet music, charts and signatures from an artist's Commons category are left out, and files named after the artist come before the others.
