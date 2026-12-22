@@ -1,0 +1,1 @@
+- **Starting after an upgrade.** An upgrade that improves a source no longer rewrites everything that source has said before the service listens, which could take a minute on a full database.

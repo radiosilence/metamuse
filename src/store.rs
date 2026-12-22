@@ -22,15 +22,17 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_revisions.sql"),
     include_str!("../migrations/0003_idle_work.sql"),
+    include_str!("../migrations/0004_revised_at.sql"),
 ];
 /// Idle connections kept for reuse; a burst past it opens and drops extras.
 const KEEP_IDLE: usize = 8;
 
 /// The queue that turns names into entities; its jobs name refs.
 pub const RESOLVE: &str = "resolve";
-/// The `expires_at` of an answer to be replaced as soon as it can be: from an
-/// earlier revision of its source, or one a caller asked to have refreshed.
-/// Until then it is served as incomplete.
+/// The `expires_at` of an answer to be replaced as soon as it can be: one a
+/// caller asked to have refreshed, or as [`entity`] and [`reference`] read it,
+/// from an earlier revision of its source. Until then it is served as
+/// incomplete.
 pub const SUPERSEDED: i64 = 0;
 /// How old an answer has to be for a caller to have it refreshed.
 const REFRESHABLE_AFTER: i64 = 10 * 60 * SECOND;
@@ -221,7 +223,9 @@ const ENTITY_BY_MBID: &str = "SELECT id, name, mbid, asked_at, kind FROM entitie
     (SELECT coalesce(merged_into, id) FROM entities WHERE kind = ?1 AND mbid = ?2)";
 const ENTITY_BY_ID: &str = "SELECT id, name, mbid, asked_at, kind FROM entities WHERE id =
     (SELECT coalesce(merged_into, id) FROM entities WHERE id = ?1)";
-const FACTS: &str = "SELECT source, outcome, body, expires_at FROM facts WHERE entity_id = ?1";
+const FACTS: &str = "SELECT f.source, f.outcome, f.body,
+        CASE WHEN f.fetched_at < r.revised_at THEN ?2 ELSE f.expires_at END
+    FROM facts f LEFT JOIN revisions r ON r.source = f.source WHERE f.entity_id = ?1";
 const ENTITY_JOBS: &str = "SELECT source, priority FROM jobs WHERE target = ?1 AND source <> ?2";
 
 pub fn entity(conn: &Connection, kind: Kind, mbid: &str) -> Result<Option<Entity>> {
@@ -263,7 +267,7 @@ fn head(row: &Row<'_>) -> Result<Entity> {
 fn filled(conn: &Connection, mut entity: Entity) -> Result<Entity> {
     entity.facts = conn
         .prepare_cached(FACTS)?
-        .query_map([entity.id], |r| {
+        .query_map([entity.id, SUPERSEDED], |r| {
             Ok(Fact {
                 source: r.get(0)?,
                 outcome: Outcome::read(&r.get::<_, String>(1)?),
@@ -292,13 +296,14 @@ pub struct Ref {
     pub job: Option<i64>,
 }
 
-const REF: &str = "SELECT r.id, r.outcome, r.entity_id, r.candidates, r.expires_at, r.asked_at,
-        (SELECT priority FROM jobs WHERE source = ?2 AND target = r.id)
-    FROM refs r WHERE r.key = ?1";
+const REF: &str = "SELECT r.id, r.outcome, r.entity_id, r.candidates,
+        CASE WHEN coalesce(r.resolved_at, 0) < v.revised_at THEN ?3 ELSE r.expires_at END,
+        r.asked_at, (SELECT priority FROM jobs WHERE source = ?2 AND target = r.id)
+    FROM refs r LEFT JOIN revisions v ON v.source = ?2 WHERE r.key = ?1";
 
 pub fn reference(conn: &Connection, key: &str) -> Result<Option<Ref>> {
     conn.prepare_cached(REF)?
-        .query_row(params![key, RESOLVE], |r| {
+        .query_row(params![key, RESOLVE, SUPERSEDED], |r| {
             Ok(Ref {
                 id: r.get(0)?,
                 outcome: r.get::<_, Option<String>>(1)?.map(|o| Outcome::read(&o)),
@@ -316,7 +321,12 @@ pub fn reference(conn: &Connection, key: &str) -> Result<Option<Ref>> {
 /// said, and what was said by sources that went by it. An older build puts its
 /// own revision back, so that what it says is superseded in turn. Run once,
 /// before anything is asked.
-pub fn revise(tx: &Transaction<'_>, sources: &[Arc<dyn Source>], resolver: i64) -> Result<()> {
+pub fn revise(
+    tx: &Transaction<'_>,
+    sources: &[Arc<dyn Source>],
+    resolver: i64,
+    now: i64,
+) -> Result<()> {
     let revisions = sources.iter().map(|s| (s.name(), s.revision()));
     for (source, revision) in revisions.chain([(RESOLVE, resolver)]) {
         let held: i64 = tx
@@ -330,24 +340,22 @@ pub fn revise(tx: &Transaction<'_>, sources: &[Arc<dyn Source>], resolver: i64) 
         if held == revision {
             continue;
         }
-        if held < revision && source == RESOLVE {
-            tx.execute("UPDATE refs SET expires_at = ?1", [SUPERSEDED])?;
-        } else if held < revision {
-            let affected = sources
-                .iter()
-                .filter(|s| s.name() == source || s.needs().contains(&source));
-            for affected in affected {
-                tx.execute(
-                    "UPDATE facts SET expires_at = ?2 WHERE source = ?1",
-                    params![affected.name(), SUPERSEDED],
-                )?;
-            }
-        }
         tx.execute(
             "INSERT INTO revisions (source, revision) VALUES (?1, ?2)
              ON CONFLICT (source) DO UPDATE SET revision = excluded.revision",
             params![source, revision],
         )?;
+        if held > revision {
+            continue;
+        }
+        let needing = sources.iter().filter(|s| s.needs().contains(&source));
+        for affected in needing.map(|s| s.name()).chain([source]) {
+            tx.execute(
+                "INSERT INTO revisions (source, revision, revised_at) VALUES (?1, 1, ?2)
+                 ON CONFLICT (source) DO UPDATE SET revised_at = excluded.revised_at",
+                params![affected, now],
+            )?;
+        }
     }
     Ok(())
 }
@@ -605,17 +613,20 @@ pub fn queued(conn: &Connection, sources: &[&str]) -> Result<bool> {
     Ok(false)
 }
 
-/// Entities a source has no answer about from after ?6, though those it needs
-/// do. The planner would rather sort the whole table, and read each answer to
-/// its end.
+/// Entities a source has no answer about that lasts past ?6 and is no older
+/// than ?10, though those it needs do. The planner would rather sort the whole
+/// table, and read each answer to its end.
 const UNANSWERED: &str = "SELECT e.id FROM entities e INDEXED BY entities_asked
     WHERE e.asked_at BETWEEN ?1 AND ?2 AND e.merged_into IS NULL AND e.kind IN (?3, ?4)
       AND NOT EXISTS (SELECT 1 FROM facts f INDEXED BY facts_expiry
-          WHERE f.entity_id = e.id AND f.source = ?5 AND f.expires_at > ?6)
+          WHERE f.entity_id = e.id AND f.source = ?5
+              AND f.expires_at > ?6 AND f.fetched_at >= ?10)
       AND (?7 = '' OR EXISTS (SELECT 1 FROM facts f INDEXED BY facts_expiry
-          WHERE f.entity_id = e.id AND f.source = ?7 AND f.expires_at > ?6))
+          WHERE f.entity_id = e.id AND f.source = ?7
+              AND f.expires_at > ?6 AND f.fetched_at >= ?11))
       AND (?8 = '' OR EXISTS (SELECT 1 FROM facts f INDEXED BY facts_expiry
-          WHERE f.entity_id = e.id AND f.source = ?8 AND f.expires_at > ?6))
+          WHERE f.entity_id = e.id AND f.source = ?8
+              AND f.expires_at > ?6 AND f.fetched_at >= ?12))
     ORDER BY e.asked_at DESC LIMIT ?9";
 
 /// Up to `limit` entities for a source to improve while nobody asks, but for
@@ -634,11 +645,23 @@ pub fn unanswered(
     let (Some(kind), Some(other)) = (kinds.first(), kinds.last()) else {
         return Ok(Vec::new());
     };
+    let revised_at = |source: &str| -> Result<i64> {
+        let revised_at = conn
+            .prepare_cached("SELECT revised_at FROM revisions WHERE source = ?1")?
+            .query_row([source], |r| r.get(0))
+            .optional()?;
+        Ok(revised_at.unwrap_or(0))
+    };
+    let since = [
+        revised_at(source.name())?,
+        revised_at(first)?,
+        revised_at(second)?,
+    ];
     let mut query = conn.prepare_cached(UNANSWERED)?;
-    let wanted = (now - WANTED_FOR, i64::MAX, now);
-    // An answer about one of these does until somebody asks.
-    let unasked = (UNASKED, UNASKED, SUPERSEDED - 1);
-    for (from, to, valid_after) in [wanted, unasked] {
+    let wanted = (now - WANTED_FOR, i64::MAX, now, since);
+    // Any answer about one of these does until somebody asks.
+    let unasked = (UNASKED, UNASKED, SUPERSEDED - 1, [0; 3]);
+    for (from, to, valid_after, since) in [wanted, unasked] {
         let mut found: Vec<i64> = query
             .query_map(
                 params![
@@ -650,7 +673,10 @@ pub fn unanswered(
                     valid_after,
                     first,
                     second,
-                    i64::try_from(limit + except.len()).unwrap_or(i64::MAX)
+                    i64::try_from(limit + except.len()).unwrap_or(i64::MAX),
+                    since[0],
+                    since[1],
+                    since[2]
                 ],
                 |r| r.get(0),
             )?
@@ -1066,18 +1092,18 @@ mod tests {
             let fact = facts.iter().find(|f| f.source == source);
             fact.expect("answered").expires_at
         };
-        let revise = |test: &mut Test| {
+        let revise = |test: &mut Test, now: i64| {
             let sources = registry(None);
             let tx = write(&mut test.conn).unwrap();
-            revise(&tx, &sources, 1).unwrap();
+            revise(&tx, &sources, 1, now).unwrap();
             tx.commit().unwrap();
         };
         // It is past its first revision, and nothing says which this was from.
-        revise(&mut test);
+        revise(&mut test, 2);
         assert_eq!(expiry(&test, "theaudiodb"), SUPERSEDED);
         assert_ne!(expiry(&test, "listenbrainz"), SUPERSEDED);
         test.answer("theaudiodb", None, 2);
-        revise(&mut test);
+        revise(&mut test, 3);
         assert_ne!(expiry(&test, "theaudiodb"), SUPERSEDED);
     }
 
@@ -1111,15 +1137,17 @@ mod tests {
         let mut test = Test::new();
         test.ask(Kind::Artist, RADIOHEAD, INTERACTIVE, LIMITS, 1);
         let answered = ["wikidata", "wikipedia", "listenbrainz"];
+        let mut at = 1;
         let mut superseded_by = |revision: i64| -> Vec<String> {
             for source in answered {
-                test.answer(source, None, 1);
+                test.answer(source, None, at);
             }
+            at += 1;
             let mut sources = registry(None);
             sources.retain(|s| s.name() != "wikidata");
             sources.push(Arc::new(Wikidata(revision)));
             let tx = write(&mut test.conn).unwrap();
-            revise(&tx, &sources, 1).unwrap();
+            revise(&tx, &sources, 1, at).unwrap();
             tx.commit().unwrap();
             let facts = test.radiohead().facts.into_iter();
             let mut names: Vec<String> = facts
@@ -1133,6 +1161,32 @@ mod tests {
         assert!(superseded_by(2).is_empty());
         assert!(superseded_by(1).is_empty());
         assert_eq!(superseded_by(2), ["wikidata", "wikipedia"]);
+    }
+
+    #[test]
+    fn a_later_resolver_doubts_the_names_looked_up_before_it() {
+        let mut test = Test::new();
+        let query = Query::Artist {
+            name: "Low".into(),
+            albums: Vec::new(),
+        };
+        let tx = write(&mut test.conn).unwrap();
+        let work = [Work::NewRef(query.clone())];
+        queue(&tx, &work, &test.sources, INTERACTIVE, LIMITS, 1).unwrap();
+        let look_up = |at: i64| {
+            let id = reference(&tx, &query.key()).unwrap().unwrap().id;
+            push(&tx, RESOLVE, id, INTERACTIVE, at).unwrap();
+            let job = next_query(&tx, at).unwrap().unwrap();
+            resolved(&tx, &job, &Resolution::Missing, &[], LIMITS, at).unwrap();
+        };
+        let expiry = || reference(&tx, &query.key()).unwrap().unwrap().expires_at;
+        look_up(1);
+        revise(&tx, &[], 1, 2).unwrap();
+        assert_ne!(expiry(), SUPERSEDED);
+        revise(&tx, &[], 2, 2).unwrap();
+        assert_eq!(expiry(), SUPERSEDED);
+        look_up(2);
+        assert_ne!(expiry(), SUPERSEDED);
     }
 
     #[test]
@@ -1384,6 +1438,29 @@ mod tests {
             [fresh],
             "it needs what Wikidata says"
         );
+    }
+
+    #[test]
+    fn idle_work_replaces_what_an_earlier_revision_said() {
+        let mut test = Test::new();
+        let artist = test.held(Kind::Artist, RADIOHEAD, DAY);
+        for source in ["wikidata", "wikipedia"] {
+            test.says(source, artist, NOW + 1);
+        }
+        assert!(test.unanswered("wikipedia").is_empty());
+        let mut sources = registry(None);
+        sources.retain(|s| s.name() != "wikidata");
+        sources.push(Arc::new(Wikidata(99)));
+        let tx = write(&mut test.conn).unwrap();
+        revise(&tx, &sources, 1, NOW).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(test.unanswered("wikidata"), [artist]);
+        assert!(
+            test.unanswered("wikipedia").is_empty(),
+            "what it needs is out of date too"
+        );
+        test.answer("wikidata", None, NOW);
+        assert_eq!(test.unanswered("wikipedia"), [artist]);
     }
 
     #[test]

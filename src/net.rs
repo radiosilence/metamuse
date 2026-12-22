@@ -45,9 +45,12 @@ pub const QUIET: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(30)
 };
-/// How long idle work leaves a host alone after a refusal. Each in a row that
-/// it meets itself doubles this, up to `MAX_PAUSE`.
-const IDLE_PAUSE: Duration = Duration::from_secs(10 * 60);
+/// How long idle work leaves a host alone after a refusal, unless that names a
+/// longer time. Each in a row that it meets itself doubles this, up to
+/// `MAX_IDLE_PAUSE`. MusicBrainz can refuse half of what it is asked, for a limit
+/// that everybody shares, so much longer would leave next to nothing done.
+const IDLE_PAUSE: Duration = Duration::from_secs(60);
+const MAX_IDLE_PAUSE: Duration = Duration::from_secs(60 * 60);
 
 pub struct Policy {
     pub host: &'static str,
@@ -209,7 +212,7 @@ impl Clock {
         self.next = self.next.max(now + pause);
         let idle_pause = IDLE_PAUSE
             .saturating_mul(1 << (self.refusals.idle.clamp(1, 16) - 1))
-            .min(MAX_PAUSE);
+            .min(MAX_IDLE_PAUSE);
         self.next_idle = self.next_idle.max(now + idle_pause);
     }
 }
@@ -581,7 +584,11 @@ mod tests {
         for _ in 0..40 {
             clock.refused(now, PACE, None, true);
         }
-        assert_eq!(clock.next_idle, now + MAX_PAUSE);
+        assert_eq!(clock.next_idle, now + MAX_IDLE_PAUSE);
+        // The host's own word, which holds for everybody.
+        let asked = 2 * MAX_IDLE_PAUSE;
+        clock.refused(now, PACE, Some(asked), true);
+        assert_eq!(clock.take(now, PACE, true), Err(now + asked));
     }
 
     #[test]

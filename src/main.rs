@@ -221,7 +221,7 @@ async fn open(
     let revised = sources.clone();
     db.run(move |c| {
         let tx = store::write(c)?;
-        store::revise(&tx, &revised, sources::musicbrainz::RESOLVER)?;
+        store::revise(&tx, &revised, sources::musicbrainz::RESOLVER, lookup::now())?;
         tx.commit()
     })
     .await
