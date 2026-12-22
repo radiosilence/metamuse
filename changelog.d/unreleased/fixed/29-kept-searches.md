@@ -1,0 +1,1 @@
+- **Names while MusicBrainz is busy.** Looking up an artist by name with album titles takes several searches, and one refusal used to begin them all again, so that few finished while MusicBrainz refused half of them. What was answered is now kept from one try to the next.

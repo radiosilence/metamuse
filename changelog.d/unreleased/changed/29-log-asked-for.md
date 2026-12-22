@@ -1,0 +1,1 @@
+- **The log says what was left out.** The warning for a source given up on for now names the artist or album it was about.

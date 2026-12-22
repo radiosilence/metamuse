@@ -28,9 +28,44 @@ pub struct StandIn {
     routes: Arc<Mutex<HashMap<String, (StatusCode, Value)>>>,
     asked: Arc<Mutex<Vec<String>>>,
     silent: Arc<Mutex<Option<String>>>,
+    busy: Arc<Mutex<Option<Busy>>>,
+    /// Path and query of every request that was not refused.
+    answered: Arc<Mutex<Vec<String>>>,
+}
+
+/// A host that answers one request in so many.
+struct Busy {
+    host: &'static str,
+    one_in: usize,
+    asked: usize,
 }
 
 impl StandIn {
+    /// From here on, `host` refuses all but one request in `one_in`.
+    fn busy(&self, host: &'static str, one_in: usize) {
+        *self.busy.lock() = Some(Busy {
+            host,
+            one_in,
+            asked: 0,
+        });
+    }
+
+    fn refuses(&self, path: &str) -> bool {
+        let mut busy = self.busy.lock();
+        let Some(busy) = busy.as_mut().filter(|busy| path.starts_with(busy.host)) else {
+            return false;
+        };
+        busy.asked += 1;
+        !busy.asked.is_multiple_of(busy.one_in)
+    }
+
+    /// The searches that were answered, in order.
+    fn searches(&self) -> Vec<String> {
+        let answered = self.answered.lock();
+        let searches = answered.iter().filter(|path| path.contains("?query="));
+        searches.cloned().collect()
+    }
+
     pub fn on(&self, path: &str, body: Value) {
         self.fails(path, StatusCode::OK, body);
     }
@@ -88,8 +123,17 @@ impl Test {
             let answer = answer.cloned();
             drop(routes);
             let silent = answering.silent.lock().as_ref() == Some(&path);
+            let refused = answering.refuses(&path);
+            if !refused {
+                let asked = format!("{path}?{query}");
+                answering.answered.lock().push(asked);
+            }
             answering.asked.lock().push(path);
             async move {
+                if refused {
+                    let at_once = [("retry-after", "0")];
+                    return (StatusCode::SERVICE_UNAVAILABLE, at_once).into_response();
+                }
                 if silent {
                     std::future::pending::<()>().await;
                 }
@@ -202,6 +246,81 @@ fn artist(name: &str) -> Query {
         name: name.into(),
         albums: Vec::new(),
     }
+}
+
+/// Radiohead, by name and three titles nobody has heard of. The name takes two
+/// pages of results.
+async fn searched_for() -> (Test, Ask) {
+    let test = Test::stocked().await;
+    let nothing = json!({"count": 0, "release-groups": []});
+    let titles = "musicbrainz.org/ws/2/release-group";
+    test.sources.on(titles, nothing);
+    for (offset, id, name) in [(0, OK_COMPUTER, "On a Friday"), (1, RADIOHEAD, "Radiohead")] {
+        test.sources.on(
+            &format!("musicbrainz.org/ws/2/artist?offset={offset}"),
+            json!({"count": 2, "artists": [{"id": id, "name": name}]}),
+        );
+    }
+    let ask = Ask::Words(Query::Artist {
+        name: "Radiohead".into(),
+        albums: ["One", "Two", "Three"].map(Into::into).into(),
+    });
+    (test, ask)
+}
+
+/// Looks something up without the pause between one try at a job and the next.
+async fn without_pauses(test: &Test, ask: Ask) -> Answer {
+    let hurry = async {
+        loop {
+            let due =
+                |c: &mut rusqlite::Connection| c.execute("UPDATE jobs SET not_before = 0", []);
+            test.service.db.run(due).await.unwrap();
+            test.service.changed();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        answer = test.one(ask, LONG) => answer,
+        () = hurry => unreachable!("it goes on for ever"),
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_costs_only_the_request_that_was_refused() {
+    let (test, ask) = searched_for().await;
+    test.sources.busy("musicbrainz.org", 2);
+    let answer = without_pauses(&test, ask).await;
+    assert_eq!(answer.status, LookupStatus::Ready);
+    assert_eq!(answer.found.expect("by name").mbid, RADIOHEAD);
+    let mut searches = test.sources.searches();
+    assert_eq!(searches.len(), 5, "{searches:#?}");
+    searches.sort();
+    searches.dedup();
+    assert_eq!(searches.len(), 5, "one was sent again after its answer");
+}
+
+#[tokio::test]
+async fn a_name_that_takes_many_searches_has_as_many_tries_at_each() {
+    let (test, ask) = searched_for().await;
+    // Fifty-five refusals in all.
+    test.sources.busy("musicbrainz.org", 12);
+    let answer = without_pauses(&test, ask).await;
+    assert_eq!(answer.found.expect("by name").mbid, RADIOHEAD);
+    assert_eq!(test.sources.searches().len(), 5);
+}
+
+#[tokio::test]
+async fn what_was_answered_is_forgotten_once_a_name_is_given_up_on() {
+    let (test, ask) = searched_for().await;
+    let second = "musicbrainz.org/ws/2/artist?offset=1";
+    test.sources
+        .fails(second, StatusCode::BAD_REQUEST, json!({}));
+    let answer = test.one(ask.clone(), LONG).await;
+    assert_eq!(answer.status, LookupStatus::Pending);
+    let expire = |c: &mut rusqlite::Connection| c.execute("UPDATE refs SET expires_at = 0", []);
+    test.service.db.run(expire).await.unwrap();
+    test.one(ask, LONG).await;
+    assert_eq!(test.sources.searches().len(), 10);
 }
 
 fn named(name: &str) -> Ask {
