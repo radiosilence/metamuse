@@ -99,6 +99,8 @@ Over GET, a complete answer carries an `ETag` and a `Cache-Control` that runs un
 | iTunes | Previews of an artist's music videos, as MP4 |
 | CritiqueBrainz | Reviews under Creative Commons licences, in full |
 
+A biography from Wikipedia is the opening of the artist's article. Where that is under 300 characters, as it often is for little-known bands, the first section written as prose follows it, up to about 1,500 characters in whole paragraphs.
+
 A controversy is a section of the artist's Wikipedia article, or the opening of an article of its own, under Wikipedia's heading. It is included only where that heading says what it is: a chapter of a career that mentions one among other things is left out, so an artist without any here may still have had some.
 
 A review's `excerpt` is a few of its own words, for or against. Those of the reviews that Wikipedia lists are quotations from its account of a record's reception. One is included only where its sentence names no other critic or publication and cites the same review as the score, so most reviews have none.

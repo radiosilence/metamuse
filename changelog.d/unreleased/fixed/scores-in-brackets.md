@@ -1,0 +1,1 @@
+- **Scores printed in brackets.** `(5.1/10)` in the table of reviews of a Wikipedia article came with its brackets and without `score` or `best`.

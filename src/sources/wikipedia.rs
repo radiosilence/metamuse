@@ -2,6 +2,9 @@
 //! sections on controversies, and the scores in its table of reviews, with what
 //! it quotes the critics as saying.
 //!
+//! The article on a little-known artist can open with one line and tell the
+//! rest under "History", so a biography goes on from an opening that short.
+//!
 //! A controversy may have an article of its own, which the artist's names in a
 //! note at the top of a section. The opening of that article is given too,
 //! unless the section with the note is itself given, being its summary.
@@ -18,6 +21,30 @@ use crate::net::{FetchError, Net};
 
 const HOST: &str = "en.wikipedia.org";
 const NAME: &str = "Wikipedia";
+/// An opening of fewer characters is not a biography by itself.
+const BRIEF: usize = 300;
+/// A biography that goes on from its opening stops before it is longer.
+const BIOGRAPHY: usize = 1500;
+/// How the heading of a section of lists or notes ends: "Band members", "See
+/// also".
+const LISTS: [&str; 16] = [
+    "also",
+    "awards",
+    "bibliography",
+    "citations",
+    "discography",
+    "filmography",
+    "line-up",
+    "lineup",
+    "links",
+    "members",
+    "nominations",
+    "notes",
+    "personnel",
+    "reading",
+    "references",
+    "sources",
+];
 /// The most articles Wikipedia gives the openings of at once.
 const MAX_LINKED: usize = 20;
 /// The most articles on one side of an artist read for controversies.
@@ -74,7 +101,7 @@ impl Source for Wikipedia {
     }
 
     fn revision(&self) -> i64 {
-        3
+        4
     }
 
     fn host(&self) -> &'static str {
@@ -94,7 +121,7 @@ impl Source for Wikipedia {
                     continue;
                 };
                 let page = whole(net, title).await?;
-                let mut found = article(&page);
+                let mut found = article(&page, subject.kind);
                 if let Some(found) = &mut found
                     && subject.kind == Kind::Artist
                 {
@@ -123,11 +150,15 @@ async fn whole(net: &Net, title: &str) -> Result<Value, FetchError> {
     Ok(page.unwrap_or_default())
 }
 
-fn article(page: &Value) -> Option<Found> {
+fn article(page: &Value, kind: Kind) -> Option<Found> {
     let url = page["fullurl"].as_str()?;
+    let text = match kind {
+        Kind::Artist => biography(page)?,
+        Kind::Album => opening(page)?,
+    };
     Some(Found {
         texts: vec![Text {
-            text: opening(page)?,
+            text,
             source: NAME.into(),
             url: url.to_string(),
             licence: Some(wikimedia::LICENCE.into()),
@@ -147,6 +178,57 @@ fn markup(page: &Value) -> &str {
 fn opening(page: &Value) -> Option<String> {
     let opening = sections(page["extract"].as_str()?).into_iter().next()?.text;
     (!opening.is_empty()).then_some(opening)
+}
+
+/// The opening of an artist's article and, where it is brief, whole paragraphs
+/// from the first of its sections that is written as prose. A controversy is
+/// given as one, and not here.
+fn biography(page: &Value) -> Option<String> {
+    let sections = sections(page["extract"].as_str()?);
+    let mut told = sections.first()?.text.clone();
+    if told.chars().count() < BRIEF {
+        let headings: Vec<_> = sections.iter().map(|s| (s.level, s.heading)).collect();
+        let disputed = disputed(&headings);
+        let numbered: Vec<_> = sections.iter().enumerate().skip(1).collect();
+        let listed = |section: &Section| {
+            let heading = section.heading.to_lowercase();
+            !chapter(&heading) && LISTS.iter().any(|end| heading.ends_with(end))
+        };
+        let first = numbered
+            .chunk_by(|_, (_, next)| next.level > 2)
+            .filter(|section| !listed(section[0].1))
+            .map(|section| {
+                section
+                    .iter()
+                    .filter(|(_, part)| !listed(part))
+                    .filter(|(i, _)| !disputed.iter().any(|range| range.contains(i)))
+                    .flat_map(|(_, part)| part.text.lines())
+                    .filter(|line| is_prose(line))
+                    .collect::<Vec<_>>()
+            })
+            .find(|paragraphs| !paragraphs.is_empty());
+        for (i, paragraph) in first.into_iter().flatten().enumerate() {
+            if i > 0 && told.chars().count() + paragraph.chars().count() > BIOGRAPHY {
+                break;
+            }
+            if !told.is_empty() {
+                told.push('\n');
+            }
+            told.push_str(paragraph);
+        }
+    }
+    (!told.is_empty()).then_some(told)
+}
+
+/// Whether a line of an article's plain text is a paragraph, and not an item of
+/// a list, what introduces one, or a quotation set apart from the name of who
+/// said it.
+fn is_prose(line: &str) -> bool {
+    let quoted = line.starts_with(['"', '“']) && line.ends_with(['"', '”']);
+    let ended = line
+        .trim_end_matches(['"', '”', '\'', ')', ']', ' '])
+        .ends_with(['.', '!', '?', '…']);
+    ended && !quoted
 }
 
 /// The sections of an article that are about controversies.
@@ -453,12 +535,56 @@ mod tests {
 
     #[test]
     fn the_opening_is_the_text_before_the_first_heading() {
-        let found = article(&page("Band", ARTICLE)).expect("an article");
+        let found = article(&page("Band", ARTICLE), Kind::Album).expect("an article");
         assert_eq!(
             found.texts[0].text,
             "An English band.\nThey formed in 1985."
         );
         assert_eq!(found.texts[0].licence.as_deref(), Some("CC BY-SA 4.0"));
+    }
+
+    #[test]
+    fn a_brief_opening_goes_on_with_the_first_section_of_prose() {
+        let told = |extract: &str| {
+            let found = article(&page("Band", extract), Kind::Artist).expect("an article");
+            found.texts.into_iter().next().map(|text| text.text)
+        };
+        let lists = "An English band.\n== Members ==\nAnn sang.\n== Discography ==\nFirst (1999)";
+        assert_eq!(told(lists).as_deref(), Some("An English band."));
+        // The words are in the subsections, among lists and a controversy.
+        let history = "== History ==\n=== Formation ===\nThey met in Leeds.\nThe band was:\nAnn – voice\n\
+            === Members ===\nBob left.\n=== Flag controversy ===\nIt was burnt.\n\
+            === Line-up changes ===\n\"We carry on.\"\n— Bob\nThey \"parted\" (in 2001.)\n\
+            === 2002–2004: New members ===\nCat joined.\n== Style ==\nLoud.";
+        assert_eq!(
+            told(&format!("{lists}\n{history}")).as_deref(),
+            Some("An English band.\nThey met in Leeds.\nThey \"parted\" (in 2001.)\nCat joined.")
+        );
+        // An opening that says enough is left alone.
+        let long = "They played. ".repeat(24);
+        assert_eq!(
+            told(&format!("{long}\n{history}")).as_deref(),
+            Some(long.trim())
+        );
+        // An album's is a description however short it is.
+        let album = article(&page("Album", &format!("{lists}\n{history}")), Kind::Album);
+        assert_eq!(album.expect("an article").texts[0].text, "An English band.");
+    }
+
+    #[test]
+    fn a_biography_stops_at_a_paragraph() {
+        let paragraph = |c: &str, len: usize| format!("{}.", c.repeat(len - 1));
+        let told = |lengths: [usize; 3]| {
+            let [a, b, c] = lengths;
+            let (a, b, c) = (paragraph("a", a), paragraph("b", b), paragraph("c", c));
+            let extract = format!("A band.\n== History ==\n{a}\n{b}\n{c}");
+            let text = biography(&page("Band", &extract)).expect("a biography");
+            text.lines().map(str::len).collect::<Vec<_>>()
+        };
+        assert_eq!(told([600, 600, 600]), [7, 600, 600]);
+        assert_eq!(told([600, 200, 600]), [7, 600, 200, 600]);
+        // The first is never cut, nor left out for its length.
+        assert_eq!(told([2000, 10, 10]), [7, 2000]);
     }
 
     #[test]
@@ -521,7 +647,7 @@ mod tests {
 
     #[test]
     fn a_controversy_holds_its_subsections_and_nothing_after_them() {
-        let found = article(&page("Band", ARTICLE)).expect("an article");
+        let found = article(&page("Band", ARTICLE), Kind::Artist).expect("an article");
         let [controversy] = &found.controversies[..] else {
             panic!("one section is about controversies");
         };
@@ -651,7 +777,9 @@ mod tests {
 
     #[test]
     fn a_missing_page_is_nothing() {
-        assert_eq!(article(&json!({"title": "X", "missing": true})), None);
-        assert_eq!(article(&Value::Null), None);
+        for kind in [Kind::Artist, Kind::Album] {
+            assert_eq!(article(&json!({"title": "X", "missing": true}), kind), None);
+            assert_eq!(article(&Value::Null, kind), None);
+        }
     }
 }
