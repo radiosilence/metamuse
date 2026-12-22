@@ -23,6 +23,7 @@ cargo run --release -- schema     # print the GraphQL schema
 | `PUBLIC_KEY` | | What those requests carry as `Authorization: Bearer`. At least 16 characters |
 | `DATABASE_PATH` | `metamuse.db` | SQLite file holding the cache and the queue. One process at a time |
 | `MAX_ENTITIES` | `100000` | Artists and albums kept before those longest unasked for make way |
+| `IDLE_PERCENT` | `25` | Percent of each source's pace that `serve` spends on [improving what it holds while nobody asks](#while-nobody-asks). At most 50, and 0 switches it off |
 | `RUST_LOG` | `metamuse=info,warn` | Log filter |
 
 `serve` answers GraphQL at `/graphql`, MCP at `/mcp`, and `ok` at `/healthz`.
@@ -107,6 +108,19 @@ A review's `excerpt` is a few of its own words, for or against. Those of the rev
 
 Every text and picture names its source, and its licence where it has one. Pictures and video are linked to where they are kept. Apple offers its previews for streaming beside a link to the video, so show each `motion` item with its `link`.
 
+## While nobody asks
+
+**`serve` sends requests of its own accord.** Once nobody has asked a source for anything for 30 seconds, metamuse asks it about what is held, in this order:
+
+1. Artists and albums that somebody asked for in the last 90 days and whose answer has expired, was never given, or is from before an upgrade that improved the source. Those asked for latest come first.
+2. The other albums and EPs of the artists among them, without live records and compilations, and up to 50 for each artist. They lead to nothing further.
+
+None of this delays a lookup or counts towards `retryAfterMs`. An idle request is dropped as soon as somebody asks the same source for something. Idle work keeps to a quarter of each source's pace, and leaves a source alone for ten minutes after it refuses a request, then for twice as long each time, up to a day.
+
+Records found this way are added only while the table is under nine tenths of `MAX_ENTITIES`, and are the first to make way. Being improved does not count as being asked for, so what people use is kept as before.
+
+The log says when a source begins this after being busy, and once an hour how many answers it stored. `IDLE_PERCENT=0` switches it off, as does `idlePercent: 0` in the Pulumi package. `stdio` never does it.
+
 ## How it is put together
 
 ```
@@ -116,6 +130,7 @@ src/sources/     one file for each source
 src/net.rs       the HTTP client, which paces each host
 src/store.rs     SQLite: entities, facts, and the queue
 src/worker.rs    one task for each source, working through its queue
+src/idle.rs      what those tasks do when their queue is empty
 src/lookup.rs    answers from the store and queues what is missing
 src/api.rs       the GraphQL schema
 src/mcp.rs       the same schema as two MCP tools
@@ -123,7 +138,7 @@ src/server.rs    HTTP
 deploy/pulumi/   the Pulumi package
 ```
 
-Adding a source is a file implementing `Source`, a line in `registry()` in `src/sources/mod.rs`, and its host's pace in `src/net.rs`. Entities already held are asked about the next time somebody looks them up.
+Adding a source is a file implementing `Source`, a line in `registry()` in `src/sources/mod.rs`, and its host's pace in `src/net.rs`. Entities already held are asked about while nobody asks, or the next time somebody looks them up.
 
 ## Security
 

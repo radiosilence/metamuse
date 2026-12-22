@@ -19,7 +19,7 @@ const LIMITS: Limits = Limits {
     entities: 1000,
     refs: 1000,
 };
-const LONG: Duration = Duration::from_secs(10);
+pub const LONG: Duration = Duration::from_secs(10);
 
 /// Answers by host and path, and keeps count of what it was asked. A path may
 /// be followed by `?` and words that have to be in the query.
@@ -27,14 +27,20 @@ const LONG: Duration = Duration::from_secs(10);
 pub struct StandIn {
     routes: Arc<Mutex<HashMap<String, (StatusCode, Value)>>>,
     asked: Arc<Mutex<Vec<String>>>,
+    silent: Arc<Mutex<Option<String>>>,
 }
 
 impl StandIn {
-    fn on(&self, path: &str, body: Value) {
+    pub fn on(&self, path: &str, body: Value) {
         self.fails(path, StatusCode::OK, body);
     }
 
-    fn fails(&self, path: &str, status: StatusCode, body: Value) {
+    /// Never answers at this path, or at any where it is `None`.
+    pub fn hangs(&self, path: Option<&str>) {
+        *self.silent.lock() = path.map(Into::into);
+    }
+
+    pub fn fails(&self, path: &str, status: StatusCode, body: Value) {
         self.routes.lock().insert(path.into(), (status, body));
     }
 
@@ -50,13 +56,19 @@ impl StandIn {
 pub struct Test {
     pub service: Arc<Service>,
     pub sources: StandIn,
-    _workers: JoinSet<()>,
+    base: String,
+    workers: JoinSet<()>,
     _tasks: JoinSet<()>,
     _dir: tempfile::TempDir,
 }
 
 impl Test {
     pub async fn new() -> Self {
+        Self::idling(0).await
+    }
+
+    /// Spending so much of each host's pace on idle work.
+    async fn idling(percent: u32) -> Self {
         let sources = StandIn::default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -75,8 +87,12 @@ impl Test {
                 .or_else(|| routes.get(&path));
             let answer = answer.cloned();
             drop(routes);
+            let silent = answering.silent.lock().as_ref() == Some(&path);
             answering.asked.lock().push(path);
             async move {
+                if silent {
+                    std::future::pending::<()>().await;
+                }
                 let (status, body) = answer.unwrap_or((StatusCode::NOT_FOUND, json!({})));
                 (status, axum::Json(body)).into_response()
             }
@@ -87,20 +103,36 @@ impl Test {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("test.db")).await.unwrap();
         let service = Service::new(db, registry(None), LIMITS);
-        let workers = worker::start(&service, Net::against(base));
+        let workers = worker::start(&service, Net::against(base.clone(), percent));
         Self {
             service,
             sources,
-            _workers: workers,
+            base,
+            workers,
             _tasks: tasks,
             _dir: dir,
         }
     }
 
-    /// Radiohead and OK Computer, as MusicBrainz and the Cover Art Archive
-    /// have them. No other source knows them.
+    /// Stops the workers wherever they are, and starts others that do idle work.
+    pub async fn restart(&mut self) {
+        self.workers.shutdown().await;
+        self.workers = worker::start(&self.service, Net::against(self.base.clone(), 50));
+    }
+
+    /// Knowing Radiohead and OK Computer, as MusicBrainz and the Cover Art
+    /// Archive have them. No other source does.
     pub async fn stocked() -> Self {
-        let test = Self::new().await;
+        Self::new().await.stock()
+    }
+
+    /// As `stocked`, and improving what is held while nobody asks.
+    pub async fn idle() -> Self {
+        Self::idling(50).await.stock()
+    }
+
+    fn stock(self) -> Self {
+        let test = self;
         test.sources.on(
             "musicbrainz.org/ws/2/artist",
             json!({"count": 1, "artists": [{"id": RADIOHEAD, "name": "Radiohead"}]}),
@@ -145,7 +177,7 @@ impl Test {
         self.service.db.run(outcome).await.unwrap()
     }
 
-    async fn one(&self, ask: Ask, wait: Duration) -> Answer {
+    pub async fn one(&self, ask: Ask, wait: Duration) -> Answer {
         let mut answers = self
             .service
             .lookup(vec![ask], Caller::local(), wait)
@@ -156,7 +188,7 @@ impl Test {
     }
 }
 
-fn radiohead() -> Ask {
+pub fn radiohead() -> Ask {
     Ask::Entity {
         kind: Kind::Artist,
         mbid: RADIOHEAD.into(),

@@ -1,6 +1,7 @@
 //! metamuse: music metadata from many sources, answered from one cache.
 
 mod api;
+mod idle;
 mod lookup;
 mod mcp;
 mod model;
@@ -55,6 +56,11 @@ enum Command {
             requires = "public_bind"
         )]
         public_key: Option<String>,
+        /// Percent of each source's pace spent on improving what is held while
+        /// nobody asks for anything. 0 switches that off
+        #[arg(long, env = "IDLE_PERCENT", default_value_t = 25,
+              value_parser = clap::value_parser!(u32).range(0..=50))]
+        idle_percent: u32,
         #[command(flatten)]
         store: Store,
     },
@@ -109,7 +115,8 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Stdio { store } => {
-            let (schema, _workers) = open(store).await?;
+            // It runs only as long as somebody is using it.
+            let (schema, _workers) = open(store, 0).await?;
             mcp::stdio(schema).await
         }
         Command::Serve {
@@ -117,12 +124,13 @@ async fn run(cli: Cli) -> Result<()> {
             behind_proxy,
             public_bind,
             public_key,
+            idle_percent,
             store,
         } => {
             let public_key = public_key.as_deref().map(key).transpose()?;
             // Before the database opens, so that a SIGTERM meanwhile is heard.
             let term = signal(SignalKind::terminate()).context("installing the SIGTERM handler")?;
-            let (schema, _workers) = open(store).await?;
+            let (schema, _workers) = open(store, idle_percent).await?;
             let options = server::Options {
                 behind_proxy,
                 // A proxy passes on the name it is reached by.
@@ -196,7 +204,10 @@ fn key(key: &str) -> Result<String> {
     Ok(key.to_string())
 }
 
-async fn open(store: Store) -> Result<(api::MusicSchema, tokio::task::JoinSet<()>)> {
+async fn open(
+    store: Store,
+    idle_percent: u32,
+) -> Result<(api::MusicSchema, tokio::task::JoinSet<()>)> {
     let db = store::Db::open(&store.database)
         .await
         .with_context(|| format!("opening {}", store.database.display()))?;
@@ -216,7 +227,8 @@ async fn open(store: Store) -> Result<(api::MusicSchema, tokio::task::JoinSet<()
     .await
     .context("marking what older sources said")?;
     let service = lookup::Service::new(db, sources, limits);
-    let workers = worker::start(&service, net::Net::new().context("building the client")?);
+    let net = net::Net::new(idle_percent).context("building the client")?;
+    let workers = worker::start(&service, net);
     Ok((api::schema(service), workers))
 }
 

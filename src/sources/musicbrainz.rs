@@ -22,6 +22,8 @@ const MAX_PAGES: usize = 3;
 const MAX_CANDIDATES: usize = 10;
 const MAX_GENRES: usize = 12;
 const MAX_LINKS: usize = 80;
+/// Of one artist's records, how many are listed.
+const MAX_RECORDS: usize = 50;
 
 pub struct MusicBrainz;
 
@@ -225,6 +227,44 @@ struct Release {
 struct ReleaseGroup {
     id: String,
     title: String,
+}
+
+#[derive(Deserialize)]
+struct Records {
+    #[serde(rename = "release-groups", default)]
+    albums: Vec<AlbumHit>,
+}
+
+/// Albums and EPs an artist is credited with.
+pub async fn records(net: &Net, artist: &str) -> Result<Vec<Candidate>, FetchError> {
+    let query = [
+        ("artist", artist),
+        ("type", "album|ep"),
+        ("limit", SEARCHED),
+        ("fmt", "json"),
+    ];
+    let listed: Option<Records> = net.get(HOST, "/ws/2/release-group", &query).await?;
+    Ok(listed.map(studio).unwrap_or_default())
+}
+
+/// Leaves out live records and compilations, which can be most of a list and
+/// have little written about them.
+fn studio(listed: Records) -> Vec<Candidate> {
+    let secondary = |hit: &AlbumHit, kind: &str| {
+        let kinds = hit.secondary.iter().flatten();
+        kinds.into_iter().any(|k| k == kind)
+    };
+    listed
+        .albums
+        .into_iter()
+        .filter(|hit| !secondary(hit, "Live") && !secondary(hit, "Compilation"))
+        .take(MAX_RECORDS)
+        .map(|hit| Candidate {
+            mbid: hit.id,
+            name: hit.title,
+            disambiguation: filled(hit.disambiguation),
+        })
+        .collect()
 }
 
 /// Looks a caller's words up. Only an exact name (as [`fold`] sees it) counts:
@@ -460,6 +500,21 @@ mod tests {
                 artist: None,
             }],
         }
+    }
+
+    #[test]
+    fn an_artists_records_are_those_made_as_such() {
+        let listed = r#"{"release-group-count": 4, "release-groups": [
+            {"id": "1", "title": "OK Computer", "primary-type": "Album", "secondary-types": []},
+            {"id": "2", "title": "I Might Be Wrong", "secondary-types": ["Live"]},
+            {"id": "3", "title": "The Best Of", "secondary-types": ["Compilation"]},
+            {"id": "4", "title": "Airbag / How Am I Driving?", "primary-type": "EP"}
+        ]}"#;
+        let titles: Vec<String> = studio(serde_json::from_str(listed).unwrap())
+            .into_iter()
+            .map(|record| record.name)
+            .collect();
+        assert_eq!(titles, ["OK Computer", "Airbag / How Am I Driving?"]);
     }
 
     fn id(resolution: Resolution) -> Option<String> {
