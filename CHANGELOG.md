@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.0
+
+### Added
+
+- **Controversies told only in a chapter of a career.** Where an artist has none under a heading of their own and a chapter's heading names a charge, `controversies` gives that chapter's paragraphs on the charge and on what was answered, as for Crystal Castles.
+
 ## 0.10.0
 
 ### Added
