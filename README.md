@@ -87,9 +87,9 @@ Over GET, a complete answer carries an `ETag` and a `Cache-Control` that runs un
 | Source | Gives |
 |---|---|
 | MusicBrainz | Names, genres, links, and the search that turns a name into an id |
-| Wikidata | Which article, picture category, Deezer page and Apple artist belong to an id |
-| Wikipedia | Biographies and descriptions, controversy sections, and the scores in an album's table of reviews |
-| Wikimedia Commons | Photographs, with author and licence |
+| Wikidata | Which article, pictures, Deezer page and Apple artist belong to an id |
+| Wikipedia | Biographies and descriptions, controversies, and the scores in an album's table of reviews |
+| Wikimedia Commons | Photographs said to depict the artist, with author and licence |
 | Cover Art Archive | Front covers |
 | Bandcamp | The start of the notes on an album's page, where it has no Wikipedia article |
 | TheAudioDB | Pictures, logos, banners and backgrounds, and the start of its text where there is no Wikipedia article |
@@ -97,6 +97,8 @@ Over GET, a complete answer carries an `ETag` and a `Cache-Control` that runs un
 | Deezer | An artist's picture and related artists |
 | iTunes | Previews of an artist's music videos, as MP4 |
 | CritiqueBrainz | Reviews under Creative Commons licences, in full |
+
+A controversy is a section of the artist's Wikipedia article, or the opening of an article of its own, under Wikipedia's heading. It is included only where that heading says what it is: a chapter of a career that mentions one among other things is left out, so an artist without any here may still have had some.
 
 Every text and picture names its source, and its licence where it has one. Pictures and video are linked to where they are kept. Apple offers its previews for streaming beside a link to the video, so show each `motion` item with its `link`.
 

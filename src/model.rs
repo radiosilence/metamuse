@@ -61,6 +61,9 @@ pub struct Found {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Ids {
+    /// The Wikidata item, as `Q44190`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wikidata: Option<String>,
     /// English Wikipedia article title.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wikipedia: Option<String>,
@@ -82,6 +85,7 @@ impl Ids {
     /// Fills what is missing here from `other`.
     pub fn or(self, other: Self) -> Self {
         Self {
+            wikidata: self.wikidata.or(other.wikidata),
             wikipedia: self.wikipedia.or(other.wikipedia),
             commons_category: self.commons_category.or(other.commons_category),
             photo: self.photo.or(other.photo),

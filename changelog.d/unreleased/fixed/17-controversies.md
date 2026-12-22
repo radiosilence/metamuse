@@ -1,0 +1,1 @@
+- **More controversies, and fewer that are not.** Controversies with a Wikipedia article of their own are included, as are sections on sexual offences and criminal convictions. A chapter of a career that mentions a controversy among other things is no longer called one.

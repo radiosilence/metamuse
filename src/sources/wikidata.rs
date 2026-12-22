@@ -1,4 +1,4 @@
-//! Wikidata: which Wikipedia article, Commons category, Deezer page and Apple
+//! Wikidata: which item, Wikipedia article, Commons category, Deezer page and Apple
 //! artist belong to a MusicBrainz id. Fifty ids to a request, artists and albums mixed, so a
 //! whole library is identified in a few hundred requests.
 
@@ -18,6 +18,10 @@ pub struct Wikidata;
 impl Source for Wikidata {
     fn name(&self) -> &'static str {
         "wikidata"
+    }
+
+    fn revision(&self) -> i64 {
+        2
     }
 
     fn host(&self) -> &'static str {
@@ -93,6 +97,7 @@ fn merge(item: &Value, subjects: &[Subject], answers: &mut [Option<Found>]) {
     let first = |property| values(item, property).next().map(String::from);
     let number = |property| first(property).filter(|id| id.bytes().all(|b| b.is_ascii_digit()));
     let ids = Ids {
+        wikidata: item["id"].as_str().map(String::from),
         wikipedia: item["sitelinks"]["enwiki"]["title"]
             .as_str()
             .map(String::from),
@@ -137,6 +142,7 @@ mod tests {
         }];
         let item = |title: &str| {
             json!({
+                "id": format!("Q {title}"),
                 "sitelinks": {"enwiki": {"title": title}},
                 "claims": {"P436": [{"mainsnak": {"datavalue":
                     {"value": "b1392450-e666-3926-a536-22c65f834433"}}}]}
@@ -151,6 +157,7 @@ mod tests {
         );
         let found = answers[0].take().expect("the item names the album");
         assert_eq!(found.ids.wikipedia.as_deref(), Some("OK Computer"));
+        assert_eq!(found.ids.wikidata.as_deref(), Some("Q OK Computer"));
     }
 
     #[test]

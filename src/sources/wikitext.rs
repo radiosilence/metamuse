@@ -1,4 +1,5 @@
-//! The reviews in a Wikipedia article's source.
+//! What only a Wikipedia article's source has: its reviews, and the articles
+//! its sections point to.
 //!
 //! An album's article has one or two `{{Album ratings}}` tables, each row a
 //! publication, a score and a citation:
@@ -218,6 +219,63 @@ fn date(written: &str) -> Option<String> {
         }
     }
     (written.len() == 4 && written.bytes().all(|b| b.is_ascii_digit())).then(|| written.to_string())
+}
+
+/// The notes in a section that point to an article on its subject.
+const NOTES: &[&str] = &[
+    "main",
+    "main article",
+    "further",
+    "further information",
+    "see also",
+];
+
+/// A section, and the articles its notes point to.
+pub struct Noted {
+    /// 1 for the opening, 2 for `== Heading ==`, and so on.
+    pub level: usize,
+    pub heading: String,
+    pub articles: Vec<String>,
+}
+
+pub fn noted(source: &str) -> Vec<Noted> {
+    let source = without(source, "<!--", "-->");
+    let mut sections = vec![(1, String::new(), 0..source.len())];
+    let mut at = 0;
+    for line in source.split_inclusive('\n') {
+        if let Some((level, heading)) = heading(line.trim()) {
+            if let Some((_, _, body)) = sections.last_mut() {
+                body.end = at;
+            }
+            sections.push((level, text(heading), at + line.len()..source.len()));
+        }
+        at += line.len();
+    }
+    sections
+        .into_iter()
+        .map(|(level, heading, body)| Noted {
+            level,
+            heading,
+            articles: templates(&source[body])
+                .filter(|t| NOTES.contains(&t.name.as_str()))
+                .flat_map(|t| t.fields)
+                // The named ones say how to show the others.
+                .filter(|(key, _)| key.bytes().all(|b| b.is_ascii_digit()))
+                .filter_map(|(_, title)| {
+                    let title = title.split(['#', '{']).next()?.trim().replace('_', " ");
+                    (!title.is_empty()).then_some(title)
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+/// The level and words of a line that is a heading, in an article's source or
+/// its plain text.
+pub fn heading(line: &str) -> Option<(usize, &str)> {
+    let level = line.bytes().take_while(|b| *b == b'=').count();
+    (level >= 2 && line.len() > 2 * level && line.ends_with(&line[..level]))
+        .then(|| (level, line[level..line.len() - level].trim()))
 }
 
 struct Template {
@@ -495,6 +553,32 @@ mod tests {
     }
 
     #[test]
+    fn a_sections_notes_name_the_articles_on_its_subject() {
+        let source = "{{Infobox|name=X}}\n== Career ==\n\
+            === 2007–2009: ''Graduation'' and [[MTV|awards]] <!-- linked --> ===\n\
+            {{Main|Graduation (album){{!}}''Graduation''|l2=shown|X_awards controversy#Aftermath}}\n\
+            {{Quote|Long.}}\n==Notes==\n{{see also|Y}}";
+        let noted = noted(source);
+        let read: Vec<_> = noted
+            .iter()
+            .map(|s| (s.level, s.heading.as_str(), s.articles.join("|")))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (1, "", String::new()),
+                (2, "Career", String::new()),
+                (
+                    3,
+                    "2007–2009: Graduation and awards",
+                    "Graduation (album)|X awards controversy".into()
+                ),
+                (2, "Notes", "Y".into()),
+            ]
+        );
+    }
+
+    #[test]
     fn unfinished_markup_is_survived() {
         for source in [
             "{{Album ratings",
@@ -506,6 +590,7 @@ mod tests {
             "é{{é|é}}é",
         ] {
             reviews(source, ARTICLE);
+            noted(source);
         }
     }
 

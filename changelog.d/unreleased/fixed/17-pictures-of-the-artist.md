@@ -1,0 +1,1 @@
+- **Fewer pictures that are not of the artist.** Wikimedia Commons is asked for the files whose structured data says that they depict the artist, and their category is read only where few do. Most tickets, sleeves, houses, statues and fan art are left out, and pictures from different occasions come first.

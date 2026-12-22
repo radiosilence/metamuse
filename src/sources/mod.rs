@@ -19,8 +19,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
+use unicode_normalization::UnicodeNormalization;
 
-use crate::model::{Found, Ids, Kind};
+use crate::model::{Found, Ids, Kind, fold};
 use crate::net::{FetchError, Net};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -80,7 +81,8 @@ pub fn registry() -> Vec<Arc<dyn Source>> {
         Arc::new(musicbrainz::MusicBrainz),
         Arc::new(wikidata::Wikidata),
         Arc::new(wikipedia::Wikipedia),
-        Arc::new(commons::Commons),
+        Arc::new(commons::Chosen),
+        Arc::new(commons::Photographs),
         Arc::new(bandcamp::Bandcamp),
         Arc::new(cover_art::CoverArtArchive),
         Arc::new(theaudiodb::TheAudioDb),
@@ -121,6 +123,29 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
         .filter(|word| !word.is_empty())
 }
 
+/// A title less any `(band)` after it.
+fn bare(title: &str) -> &str {
+    title.split(" (").next().unwrap_or(title)
+}
+
+/// Whether a text holds the whole of a name, less any `(band)` after it and
+/// without regard to accents. "The" may be missing from the front of a name,
+/// unless that leaves one word: "Fall" is in the titles of much besides The
+/// Fall.
+fn holds(title: &str, name: &str) -> bool {
+    let folded = |text: &str| -> Vec<String> {
+        // Composed, or a word would end at each accent.
+        let text: String = text.replace('&', " and ").nfc().collect();
+        words(&text).map(fold).collect()
+    };
+    let (name, title) = (folded(bare(name)), folded(title));
+    let name = match &name[..] {
+        [the, rest @ ..] if the == "the" && rest.len() > 1 => rest,
+        name => name,
+    };
+    !name.is_empty() && title.windows(name.len()).any(|run| run == name)
+}
+
 /// The first `limit` characters or so of a text, ending on a whole word.
 fn excerpt(text: &str, limit: usize) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -159,6 +184,37 @@ mod tests {
             plain("<a href=\"//x\">Michell\n Zappa</a> &amp; co &amp;lt;"),
             "Michell Zappa & co &lt;"
         );
+    }
+
+    #[test]
+    fn a_title_holds_a_name_as_whole_words() {
+        assert!(holds("File:low live 2011.jpg", "Low (band)"));
+        assert!(!holds("Yellow stage.jpg", "Low (band)"));
+        assert!(!holds("Yellow stage.jpg", "!!!"));
+    }
+
+    #[test]
+    fn a_name_is_held_however_its_accents_are_written() {
+        for title in [
+            "Sigur Ros live 2005.jpg",
+            "Sigur Rós, Leeds.jpg",
+            "Sigur Ro\u{301}s.jpg",
+        ] {
+            assert!(holds(title, "Sigur Rós"), "{title}");
+        }
+        assert!(holds("Sigur Rós.jpg", "Sigur Ros"));
+        assert!(holds("Belle and Sebastian.jpg", "Belle & Sebastian"));
+    }
+
+    #[test]
+    fn a_name_may_lose_its_article_where_more_than_a_word_is_left() {
+        assert!(holds(
+            "Velvet Underground 1966.jpg",
+            "The Velvet Underground"
+        ));
+        assert!(holds("The Fall, Manchester 1984.jpg", "The Fall (band)"));
+        assert!(!holds("Fall, Manchester 1984.jpg", "The Fall (band)"));
+        assert!(!holds("Underground 1966.jpg", "The Velvet Underground"));
     }
 
     #[test]
