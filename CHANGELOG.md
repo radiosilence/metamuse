@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.0
+
+### Added
+
+- **Reviews that nobody quotes say something of their own.** `excerpt` is the line a review's page gives for link previews, or how the review begins, for Pitchfork, The Guardian, NME, Slant and Drowned in Sound. Their `robots.txt` is followed. A quotation from Wikipedia is still preferred.
+
 ## 0.9.1
 
 ### Fixed
