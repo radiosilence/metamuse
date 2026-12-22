@@ -192,12 +192,15 @@ pub struct Query;
 impl Query {
     /// Artists, in the order of `refs` (at most 100). Returns what is known at
     /// once; `waitMs`, up to 10000, waits that long for whatever is missing.
+    /// `refresh` asks the sources again for anything they were not asked for in
+    /// the last ten minutes; what is known is `PARTIAL` until they answer.
     #[graphql(complexity = "refs.len() + child_complexity")]
     async fn artists(
         &self,
         ctx: &Context<'_>,
         refs: Vec<ArtistRef>,
         #[graphql(default)] wait_ms: i32,
+        #[graphql(default)] refresh: bool,
     ) -> Result<Vec<ArtistLookup>> {
         let asks = refs.into_iter().map(|r| {
             if let Some(mbid) = valid(r.mbid) {
@@ -217,7 +220,7 @@ impl Query {
             let name = artist;
             Ok(Ask::Words(Words::Artist { name, albums }))
         });
-        let answers = lookup(ctx, asks.collect::<Result<_>>()?, wait_ms).await?;
+        let answers = lookup(ctx, asks.collect::<Result<_>>()?, wait_ms, refresh).await?;
         Ok(answers
             .into_iter()
             .map(|a| ArtistLookup {
@@ -231,12 +234,15 @@ impl Query {
 
     /// Albums, in the order of `refs` (at most 100). Returns what is known at
     /// once; `waitMs`, up to 10000, waits that long for whatever is missing.
+    /// `refresh` asks the sources again for anything they were not asked for in
+    /// the last ten minutes; what is known is `PARTIAL` until they answer.
     #[graphql(complexity = "refs.len() + child_complexity")]
     async fn albums(
         &self,
         ctx: &Context<'_>,
         refs: Vec<AlbumRef>,
         #[graphql(default)] wait_ms: i32,
+        #[graphql(default)] refresh: bool,
     ) -> Result<Vec<AlbumLookup>> {
         let asks = refs.into_iter().map(|r| {
             if let Some(mbid) = valid(r.release_group_mbid) {
@@ -253,7 +259,7 @@ impl Query {
                 _ => Ask::Nothing,
             })
         });
-        let answers = lookup(ctx, asks.collect::<Result<_>>()?, wait_ms).await?;
+        let answers = lookup(ctx, asks.collect::<Result<_>>()?, wait_ms, refresh).await?;
         Ok(answers
             .into_iter()
             .map(|a| AlbumLookup {
@@ -282,19 +288,28 @@ fn millis(duration: Duration) -> i32 {
     i32::try_from(duration.as_millis()).unwrap_or(i32::MAX)
 }
 
-async fn lookup(ctx: &Context<'_>, asks: Vec<Ask>, wait_ms: i32) -> Result<Vec<Answer>> {
+async fn lookup(
+    ctx: &Context<'_>,
+    asks: Vec<Ask>,
+    wait_ms: i32,
+    refresh: bool,
+) -> Result<Vec<Answer>> {
     if asks.len() > MAX_REFS {
         return Err(format!("at most {MAX_REFS} refs in one query, not {}", asks.len()).into());
     }
     let wait = Duration::from_millis(u64::try_from(wait_ms).unwrap_or(0)).min(MAX_WAIT);
     let service = ctx.data::<Arc<Service>>()?;
-    let answers = service
-        .lookup(asks, *ctx.data::<Caller>()?, wait)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = format!("{e:#}"), "lookup failed");
-            async_graphql::Error::new("the lookup failed; try again")
-        })?;
+    let caller = *ctx.data::<Caller>()?;
+    let answers = async {
+        if refresh {
+            service.refresh(&asks, caller).await?;
+        }
+        service.lookup(asks, caller, wait).await
+    };
+    let answers = answers.await.map_err(|e| {
+        tracing::error!(error = format!("{e:#}"), "lookup failed");
+        async_graphql::Error::new("the lookup failed; try again")
+    })?;
     let freshness = ctx.data::<Freshness>()?;
     for answer in &answers {
         freshness.note(answer.expires_at);

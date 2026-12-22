@@ -202,7 +202,16 @@ async fn open(store: Store) -> Result<(api::MusicSchema, tokio::task::JoinSet<()
         // Several spellings lead to one thing, and a ref is small.
         refs: store.max_entities.saturating_mul(3),
     };
-    let service = lookup::Service::new(db, sources::registry(), limits);
+    let sources = sources::registry();
+    let revised = sources.clone();
+    db.run(move |c| {
+        let tx = store::write(c)?;
+        store::revise(&tx, &revised, sources::musicbrainz::RESOLVER)?;
+        tx.commit()
+    })
+    .await
+    .context("marking what older sources said")?;
+    let service = lookup::Service::new(db, sources, limits);
     let workers = worker::start(&service, net::Net::new().context("building the client")?);
     Ok((api::schema(service), workers))
 }

@@ -324,6 +324,58 @@ async fn a_name_whose_search_failed_is_waited_for_when_tried_again() {
     assert_eq!(answer.status, LookupStatus::Ready);
 }
 
+/// Every answer held as though it had been given a day ago.
+async fn a_day_later(test: &Test) {
+    let changed = test.service.db.run(|c| {
+        c.execute_batch(
+            "UPDATE facts SET fetched_at = fetched_at - 86400000;
+             UPDATE refs SET resolved_at = resolved_at - 86400000;",
+        )
+    });
+    changed.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_refresh_replaces_an_answer_but_not_one_just_given() {
+    let test = Test::stocked().await;
+    let first = test.one(radiohead(), LONG).await;
+    assert_eq!(first.status, LookupStatus::Ready);
+    let path = format!("musicbrainz.org/ws/2/artist/{RADIOHEAD}");
+    test.sources.on(&path, json!({"name": "On a Friday"}));
+    let refresh = || test.service.refresh(&[radiohead()], Caller::local());
+
+    refresh().await.unwrap();
+    let soon = test.one(radiohead(), LONG).await;
+    assert_eq!(soon.found.expect("known").name, "Radiohead");
+
+    a_day_later(&test).await;
+    refresh().await.unwrap();
+    let old = test.one(radiohead(), Duration::ZERO).await;
+    assert_eq!(old.status, LookupStatus::Partial);
+    assert_eq!(old.found.expect("still served").name, "Radiohead");
+    let new = test.one(radiohead(), LONG).await;
+    assert_eq!(new.status, LookupStatus::Ready);
+    assert_eq!(new.found.expect("known").name, "On a Friday");
+}
+
+#[tokio::test]
+async fn a_refresh_looks_again_for_a_name_that_led_nowhere() {
+    let test = Test::stocked().await;
+    let search = "musicbrainz.org/ws/2/artist";
+    test.sources.on(search, json!({"count": 0, "artists": []}));
+    let missing = test.one(named("Radiohead"), LONG).await;
+    assert_eq!(missing.status, LookupStatus::NotFound);
+    test.sources.on(
+        search,
+        json!({"count": 1, "artists": [{"id": RADIOHEAD, "name": "Radiohead"}]}),
+    );
+    a_day_later(&test).await;
+    let asks = [named("Radiohead")];
+    test.service.refresh(&asks, Caller::local()).await.unwrap();
+    let found = test.one(named("Radiohead"), LONG).await;
+    assert_eq!(found.status, LookupStatus::Ready);
+}
+
 #[test]
 fn one_household_is_one_caller() {
     let caller = |a: &str| Caller::new(a.parse().unwrap());

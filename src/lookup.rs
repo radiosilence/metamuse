@@ -16,7 +16,9 @@ use tokio::time::Instant;
 use crate::model::{Candidate, Found, Kind, Query, Similar, fold};
 use crate::net;
 use crate::sources::{Source, musicbrainz};
-use crate::store::{self, BACKGROUND, Db, Entity, INTERACTIVE, Limits, Outcome, RESOLVE, Work};
+use crate::store::{
+    self, BACKGROUND, Db, Entity, INTERACTIVE, Limits, Outcome, RESOLVE, SUPERSEDED, Work,
+};
 
 /// A request for more than this many things is a library being synced, and
 /// gives way to somebody looking at a page.
@@ -141,6 +143,35 @@ impl Service {
         self.changes.send_replace(());
     }
 
+    /// Has what is known of these asked for again, which `lookup` then does.
+    /// Each counts against the caller's allowance, as a new one would.
+    pub async fn refresh(&self, asks: &[Ask], caller: Caller) -> anyhow::Result<()> {
+        let asks = asks.to_vec();
+        let held: Vec<Held> = self
+            .db
+            .run(move |c| asks.iter().map(|ask| read(c, ask)).collect())
+            .await?;
+        let mut work: Vec<Work> = held
+            .iter()
+            .filter_map(|held| match held {
+                Held::Entity(Some(entity)) | Held::Ref(_, Some(entity)) => {
+                    Some(Work::RefreshEntity(entity.id))
+                }
+                Held::Ref(Some(r), None) => Some(Work::RefreshRef(r.id)),
+                Held::Entity(None) | Held::Ref(None, None) | Held::Nothing => None,
+            })
+            .collect();
+        self.allow(caller, &mut work);
+        let (sources, limits, at) = (self.sources.clone(), self.limits, now());
+        self.db
+            .run(move |c| {
+                let tx = store::write(c)?;
+                store::queue(&tx, &work, &sources, INTERACTIVE, limits, at)?;
+                tx.commit()
+            })
+            .await
+    }
+
     /// Answers every ask, in order, waiting up to `wait` for the sources.
     pub async fn lookup(
         &self,
@@ -226,6 +257,7 @@ impl Service {
             (Ask::Words(query), Held::Ref(Some(r), entity)) => {
                 let urgency = match r.outcome {
                     None | Some(Outcome::Failed) => priority,
+                    Some(_) if r.expires_at == SUPERSEDED => priority,
                     Some(_) => BACKGROUND,
                 };
                 if r.expires_at <= at && r.job.is_none_or(|queued| queued > urgency) {
@@ -253,7 +285,9 @@ impl Service {
             let urgency = match fact {
                 None => priority,
                 Some(fact) if fact.expires_at > at => continue,
-                Some(fact) if fact.outcome == Outcome::Failed => priority,
+                Some(fact) if fact.outcome == Outcome::Failed || fact.expires_at == SUPERSEDED => {
+                    priority
+                }
                 // It has an answer to be going on with.
                 Some(_) => BACKGROUND,
             };
@@ -269,10 +303,18 @@ impl Service {
         work
     }
 
-    /// Drops whatever would take a caller past its allowance of new things.
-    /// They are answered as pending, and queued when asked for again later.
+    /// Drops whatever would take a caller past its allowance of things to fetch.
+    /// New ones are answered as pending, and queued when asked for again later.
     fn allow(&self, caller: Caller, work: &mut Vec<Work>) {
-        let is_new = |w: &Work| matches!(w, Work::NewEntity { .. } | Work::NewRef(_));
+        let is_new = |w: &Work| {
+            matches!(
+                w,
+                Work::NewEntity { .. }
+                    | Work::NewRef(_)
+                    | Work::RefreshEntity(_)
+                    | Work::RefreshRef(_)
+            )
+        };
         if !work.iter().any(is_new) {
             return;
         }
@@ -309,10 +351,15 @@ impl Service {
         });
     }
 
-    /// Sources that have yet to answer about an entity for the first time.
+    /// Sources that have yet to answer about an entity, or whose answer is to be
+    /// replaced before it counts.
     fn outstanding<'a>(&'a self, entity: &'a Entity) -> impl Iterator<Item = &'a Arc<dyn Source>> {
-        self.applicable(entity.kind)
-            .filter(|source| !entity.facts.iter().any(|f| f.source == source.name()))
+        self.applicable(entity.kind).filter(|source| {
+            !entity
+                .facts
+                .iter()
+                .any(|f| f.source == source.name() && f.expires_at != SUPERSEDED)
+        })
     }
 
     fn unfinished(&self, held: &Held, at: i64) -> bool {
@@ -324,6 +371,7 @@ impl Service {
             }
             Held::Ref(Some(r), None) => match r.outcome {
                 None => true,
+                Some(_) if r.expires_at == SUPERSEDED => true,
                 Some(Outcome::Failed) => r.job.is_some() || r.expires_at <= at,
                 Some(_) => false,
             },
@@ -352,6 +400,7 @@ impl Service {
             Held::Nothing => plain(LookupStatus::NotFound, None),
             Held::Entity(None) | Held::Ref(None, _) => resolving(),
             Held::Ref(Some(r), None) => match r.outcome {
+                Some(_) if r.expires_at == SUPERSEDED => resolving(),
                 Some(Outcome::Ambiguous) => Answer {
                     candidates: r.candidates,
                     expires_at: Some(r.expires_at),

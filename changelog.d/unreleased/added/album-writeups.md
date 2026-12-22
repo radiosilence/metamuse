@@ -1,0 +1,1 @@
+- **Album descriptions beyond Wikipedia.** An album without a Wikipedia article is described by the start of its notes at Bandcamp or its text at TheAudioDB, with a link to the page. Artists without an article have TheAudioDB's text too.

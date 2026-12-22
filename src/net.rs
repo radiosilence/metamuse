@@ -67,6 +67,8 @@ const POLICIES: &[Policy] = &[
     policy("itunes.apple.com", 3100),
     // 30 requests a minute on the free key.
     policy("www.theaudiodb.com", 2100),
+    // Names no limit. Each artist's pages are at a name of their own before it.
+    policy("bandcamp.com", 1000),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -170,6 +172,18 @@ impl Net {
         self.json(host, request).await
     }
 
+    /// Reads the page at `https://<name>.<host><path>`, at `host`'s pace.
+    pub async fn page(
+        &self,
+        host: &str,
+        name: &str,
+        path: &str,
+    ) -> Result<Option<String>, FetchError> {
+        let request = self.http.get(self.address(&format!("{name}.{host}"), path));
+        let body = self.body(host, request).await?;
+        Ok(body.map(|body| String::from_utf8_lossy(&body).into_owned()))
+    }
+
     /// As [`Net::get`], with the parameters in the body, for lists of ids too
     /// long for an address.
     pub async fn post<T: DeserializeOwned>(
@@ -194,6 +208,22 @@ impl Net {
         name: &str,
         request: RequestBuilder,
     ) -> Result<Option<T>, FetchError> {
+        let Some(body) = self.body(name, request).await? else {
+            return Ok(None);
+        };
+        serde_json::from_slice(&body)
+            .map(Some)
+            .map_err(|e| FetchError::Unreadable {
+                host: name.to_string(),
+                reason: e.to_string(),
+            })
+    }
+
+    async fn body(
+        &self,
+        name: &str,
+        request: RequestBuilder,
+    ) -> Result<Option<Vec<u8>>, FetchError> {
         let host = self.hosts.get(name).ok_or_else(|| FetchError::Rejected {
             host: name.to_string(),
             reason: "not a host this service contacts".to_string(),
@@ -221,6 +251,14 @@ impl Net {
         };
         let mut response = match request.send().await {
             Ok(response) => response,
+            // It answered, by sending us somewhere that is not listed.
+            Err(e) if e.is_redirect() => {
+                host.clock.lock().answered();
+                return Err(FetchError::Rejected {
+                    host: name.to_string(),
+                    reason: "redirected elsewhere".to_string(),
+                });
+            }
             Err(e) => return Err(unavailable(e.without_url().to_string(), None)),
         };
         let status = response.status();
@@ -260,12 +298,7 @@ impl Net {
             }
         }
         host.clock.lock().answered();
-        serde_json::from_slice(&body)
-            .map(Some)
-            .map_err(|e| FetchError::Unreadable {
-                host: name.to_string(),
-                reason: e.to_string(),
-            })
+        Ok(Some(body))
     }
 
     /// Pauses `host` for a refusal sent as something else: Wikimedia's come
@@ -295,6 +328,7 @@ fn followed(host: &str) -> bool {
     POLICIES.iter().any(|p| p.host == host)
         || host == "archive.org"
         || host.ends_with(".archive.org")
+        || host.ends_with(".bandcamp.com")
 }
 
 fn client(https_only: bool) -> reqwest::Result<reqwest::Client> {

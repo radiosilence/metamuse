@@ -1,0 +1,1 @@
+- **`refresh` on lookups.** `refresh: true` asks the sources again for anything they were not asked for in the last ten minutes.

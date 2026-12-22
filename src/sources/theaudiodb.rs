@@ -1,16 +1,19 @@
-//! TheAudioDB: artist and album pictures made for media players. Its text is
-//! left alone, since it names no licence and is mostly Wikipedia's.
+//! TheAudioDB: artist and album pictures made for media players, and the
+//! opening of its text on those without a Wikipedia article. It names no licence
+//! for that, and for the others it is mostly Wikipedia's.
 
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use super::{Answers, Source, Subject};
-use crate::model::{Found, Image, ImageKind, Kind};
+use super::{Answers, Source, Subject, excerpt};
+use crate::model::{Found, Image, ImageKind, Kind, Text};
 use crate::net::Net;
 
 const HOST: &str = "www.theaudiodb.com";
 const NAME: &str = "TheAudioDB";
+/// In characters.
+const EXCERPT: usize = 500;
 
 const ARTIST: &[(&str, ImageKind)] = &[
     ("strArtistThumb", ImageKind::Photo),
@@ -40,8 +43,16 @@ impl Source for TheAudioDb {
         "theaudiodb"
     }
 
+    fn revision(&self) -> i64 {
+        2
+    }
+
     fn host(&self) -> &'static str {
         HOST
+    }
+
+    fn needs(&self) -> &'static [&'static str] {
+        &["wikidata"]
     }
 
     fn fetch<'a>(&'a self, net: &'a Net, subjects: &'a [Subject]) -> BoxFuture<'a, Answers> {
@@ -58,7 +69,13 @@ impl Source for TheAudioDb {
                 let row = answer
                     .and_then(|a| a.rows)
                     .and_then(|r| r.into_iter().next());
-                answers.push(row.and_then(|row| found(&row, &subject.mbid, pictures)));
+                answers.push(row.and_then(|row| {
+                    let mut found = found(&row, &subject.mbid, pictures)?;
+                    if subject.ids.wikipedia.is_none() {
+                        found.texts.extend(text(&row, subject.kind));
+                    }
+                    (found != Found::default()).then_some(found)
+                }));
             }
             Ok(answers)
         })
@@ -85,9 +102,25 @@ fn found(row: &Map<String, Value>, mbid: &str, pictures: &[(&str, ImageKind)]) -
             })
         })
         .collect();
-    (!images.is_empty()).then(|| Found {
+    Some(Found {
         images,
         ..Found::default()
+    })
+}
+
+fn text(row: &Map<String, Value>, kind: Kind) -> Option<Text> {
+    let (fields, id, page) = match kind {
+        Kind::Artist => (["strBiographyEN", "strBiography"], "idArtist", "artist"),
+        Kind::Album => (["strDescriptionEN", "strDescription"], "idAlbum", "album"),
+    };
+    let held = |field: &str| Some(row.get(field)?.as_str()?.trim()).filter(|v| !v.is_empty());
+    let text = fields.into_iter().find_map(held)?;
+    let id = held(id).filter(|id| id.bytes().all(|b| b.is_ascii_digit()))?;
+    Some(Text {
+        text: excerpt(text, EXCERPT),
+        source: NAME.into(),
+        url: format!("https://{HOST}/{page}/{id}"),
+        licence: None,
     })
 }
 
@@ -107,6 +140,18 @@ mod tests {
             1
         );
         assert_eq!(found(row, "b", ARTIST), None, "another artist's pictures");
+    }
+
+    #[test]
+    fn text_is_credited_to_its_page() {
+        let row = |json: &str| serde_json::from_str::<Map<String, Value>>(json).unwrap();
+        let album = row(r#"{"idAlbum":"21","strDescriptionEN":" ","strDescription":"A record."}"#);
+        let found = text(&album, Kind::Album).expect("a description");
+        assert_eq!(found.text, "A record.");
+        assert_eq!(found.url, "https://www.theaudiodb.com/album/21");
+        assert_eq!(text(&album, Kind::Artist), None);
+        let odd = row(r#"{"idAlbum":"../x","strDescription":"A record."}"#);
+        assert_eq!(text(&odd, Kind::Album), None);
     }
 
     #[test]

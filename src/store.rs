@@ -18,12 +18,22 @@ use crate::sources::musicbrainz::Resolution;
 use crate::sources::{Source, Subject};
 
 /// Migrations in order; `PRAGMA user_version` counts those applied.
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_init.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_init.sql"),
+    include_str!("../migrations/0002_revisions.sql"),
+];
 /// Idle connections kept for reuse; a burst past it opens and drops extras.
 const KEEP_IDLE: usize = 8;
 
 /// The queue that turns names into entities; its jobs name refs.
 pub const RESOLVE: &str = "resolve";
+/// The `expires_at` of an answer to be replaced as soon as it can be: from an
+/// earlier revision of its source, or one a caller asked to have refreshed.
+/// Until then it is served as incomplete.
+pub const SUPERSEDED: i64 = 0;
+/// How old an answer has to be for a caller to have it refreshed.
+const REFRESHABLE_AFTER: i64 = 10 * 60 * SECOND;
+
 /// Somebody is waiting for the answer.
 pub const INTERACTIVE: i64 = 0;
 /// A library is being synced, or old data refreshed.
@@ -293,6 +303,39 @@ pub fn reference(conn: &Connection, key: &str) -> Result<Option<Ref>> {
         .optional()
 }
 
+/// Supersedes whatever earlier revisions of the sources, or of the resolver,
+/// said. Run once, before anything is asked.
+pub fn revise(tx: &Transaction<'_>, sources: &[Arc<dyn Source>], resolver: i64) -> Result<()> {
+    let sources = sources.iter().map(|s| (s.name(), s.revision()));
+    for (source, revision) in sources.chain([(RESOLVE, resolver)]) {
+        let held: i64 = tx
+            .query_row(
+                "SELECT revision FROM revisions WHERE source = ?1",
+                [source],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(1);
+        if held >= revision {
+            continue;
+        }
+        if source == RESOLVE {
+            tx.execute("UPDATE refs SET expires_at = ?1", [SUPERSEDED])?;
+        } else {
+            tx.execute(
+                "UPDATE facts SET expires_at = ?2 WHERE source = ?1",
+                params![source, SUPERSEDED],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO revisions (source, revision) VALUES (?1, ?2)
+             ON CONFLICT (source) DO UPDATE SET revision = excluded.revision",
+            params![source, revision],
+        )?;
+    }
+    Ok(())
+}
+
 /// Something a lookup found wanting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Work {
@@ -311,6 +354,10 @@ pub enum Work {
     /// Marks an entity or ref as still wanted, so it is not evicted.
     TouchEntity(i64),
     TouchRef(i64),
+    /// Supersedes what is known of an entity, or a ref that led nowhere, but
+    /// for what was asked too lately to have changed.
+    RefreshEntity(i64),
+    RefreshRef(i64),
 }
 
 /// How much is kept. Past it, what has gone longest without being asked for
@@ -383,6 +430,19 @@ pub fn queue(
             Work::TouchRef(id) => {
                 tx.prepare_cached("UPDATE refs SET asked_at = ?2 WHERE id = ?1")?
                     .execute([*id, now])?;
+            }
+            Work::RefreshEntity(id) => {
+                tx.prepare_cached(
+                    "UPDATE facts SET expires_at = ?2 WHERE entity_id = ?1 AND fetched_at < ?3",
+                )?
+                .execute([*id, SUPERSEDED, now - REFRESHABLE_AFTER])?;
+            }
+            Work::RefreshRef(id) => {
+                tx.prepare_cached(
+                    "UPDATE refs SET expires_at = ?2 WHERE id = ?1 AND outcome <> 'found'
+                       AND coalesce(resolved_at, 0) < ?3",
+                )?
+                .execute([*id, SUPERSEDED, now - REFRESHABLE_AFTER])?;
             }
         }
     }
@@ -632,11 +692,14 @@ fn spread(duration: i64) -> i64 {
     duration - fastrand::i64(0..=duration / 10)
 }
 
-/// Keeps an answer already held: stale data beats none.
+/// Keeps an answer already held: stale data beats none. `fetched_at` is still
+/// when it was last asked for.
 const GIVE_UP: &str = "INSERT INTO facts (entity_id, source, outcome, body, fetched_at, expires_at)
     SELECT ?1, ?2, 'failed', NULL, ?3, ?4 WHERE EXISTS (SELECT 1 FROM entities WHERE id = ?1)
-    ON CONFLICT (entity_id, source) DO UPDATE SET expires_at = excluded.expires_at";
-const GIVE_UP_REF: &str = "UPDATE refs SET outcome = coalesce(outcome, 'failed'), expires_at = ?2
+    ON CONFLICT (entity_id, source) DO UPDATE SET fetched_at = excluded.fetched_at,
+        expires_at = excluded.expires_at";
+const GIVE_UP_REF: &str = "UPDATE refs SET outcome = coalesce(outcome, 'failed'), expires_at = ?2,
+        resolved_at = ?3
     WHERE id = ?1";
 
 /// Puts a job that failed off until later, or gives up on it for some hours.
@@ -668,7 +731,8 @@ pub fn failed(
 
 fn give_up(tx: &Transaction<'_>, source: &str, target: i64, now: i64, until: i64) -> Result<()> {
     if source == RESOLVE {
-        tx.prepare_cached(GIVE_UP_REF)?.execute([target, until])?;
+        tx.prepare_cached(GIVE_UP_REF)?
+            .execute([target, until, now])?;
     } else {
         tx.prepare_cached(GIVE_UP)?
             .execute(params![target, source, now, until])?;
@@ -711,7 +775,8 @@ pub fn resolved(
         Resolution::Missing => (Outcome::Missing, None, None, MISSING_FOR),
     };
     tx.prepare_cached(
-        "UPDATE refs SET outcome = ?2, entity_id = ?3, candidates = ?4, expires_at = ?5
+        "UPDATE refs SET outcome = ?2, entity_id = ?3, candidates = ?4, expires_at = ?5,
+             resolved_at = ?6
          WHERE id = ?1",
     )?
     .execute(params![
@@ -719,7 +784,8 @@ pub fn resolved(
         outcome.as_str(),
         entity_id,
         candidates,
-        now + spread(valid_for)
+        now + spread(valid_for),
+        now
     ])?;
     tx.prepare_cached(DONE)?
         .execute(params![RESOLVE, job.target])?;
@@ -799,6 +865,32 @@ mod tests {
             tx.commit().unwrap();
             gave_up
         }
+    }
+
+    #[test]
+    fn a_later_revision_supersedes_what_was_said_once() {
+        let mut test = Test::new();
+        test.ask(Kind::Artist, RADIOHEAD, INTERACTIVE, LIMITS, 1);
+        test.answer("musicbrainz", None, 1);
+        test.answer("theaudiodb", None, 1);
+        let expiry = |test: &Test, source: &str| {
+            let facts = test.radiohead().facts;
+            let fact = facts.iter().find(|f| f.source == source);
+            fact.expect("answered").expires_at
+        };
+        let revise = |test: &mut Test| {
+            let sources = registry();
+            let tx = write(&mut test.conn).unwrap();
+            revise(&tx, &sources, 1).unwrap();
+            tx.commit().unwrap();
+        };
+        // It is past its first revision, and nothing says which this was from.
+        revise(&mut test);
+        assert_eq!(expiry(&test, "theaudiodb"), SUPERSEDED);
+        assert_ne!(expiry(&test, "musicbrainz"), SUPERSEDED);
+        test.answer("theaudiodb", None, 2);
+        revise(&mut test);
+        assert_ne!(expiry(&test, "theaudiodb"), SUPERSEDED);
     }
 
     #[test]

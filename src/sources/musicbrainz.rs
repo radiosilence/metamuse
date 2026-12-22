@@ -10,6 +10,8 @@ use crate::model::{Candidate, Found, Ids, Kind, Link, Query, fold, mbid};
 use crate::net::{FetchError, Net};
 
 pub const HOST: &str = "musicbrainz.org";
+/// As [`Source::revision`], for how names are turned into ids.
+pub const RESOLVER: i64 = 1;
 /// The most a search returns at once. An exact name does not always score
 /// highest: sixteen artists are called Low, and all but one rank below others
 /// that only contain the word.
