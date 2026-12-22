@@ -9,6 +9,20 @@ use crate::net::Net;
 
 const HOST: &str = "en.wikipedia.org";
 const NAME: &str = "Wikipedia";
+/// How the words of a heading that names something held against the artist
+/// begin. "Assault" and "scandal" are not here: the one may have been suffered,
+/// and the other is a common title.
+const CHARGES: [&str; 6] = [
+    "allegation",
+    "accusation",
+    "antisemit",
+    "racist",
+    "misconduct",
+    "lawsuit",
+];
+/// Words beside a charge that put it on somebody else: "Campaign against racist
+/// policing", "Allegations against a director".
+const OPPOSED: [&str; 5] = ["against", "opposition", "opposing", "fighting", "activis"];
 
 pub struct Wikipedia;
 
@@ -74,7 +88,7 @@ fn article(extract: &str, source: &str, url: Option<&str>, revised: Option<&str>
     let mut controversies = Vec::new();
     let mut included = 0;
     for (i, section) in sections.iter().enumerate() {
-        if i < included || !section.heading.to_lowercase().contains("controvers") {
+        if i < included || !controversial(section.heading) {
             continue;
         }
         // The section's own text, then that of the sections inside it.
@@ -109,6 +123,31 @@ fn article(extract: &str, source: &str, url: Option<&str>, revised: Option<&str>
         controversies,
         ..Found::default()
     })
+}
+
+/// Whether a heading says its section is about a controversy. Missing one is
+/// better than calling something else one.
+fn controversial(heading: &str) -> bool {
+    let heading = heading.to_lowercase();
+    if heading.contains("controvers") {
+        return true;
+    }
+    // A chapter of a career, "2009–2012: Third album, lawsuit and tour", is
+    // mostly about the rest of what it lists.
+    if heading.starts_with(|c: char| c.is_ascii_digit()) {
+        return false;
+    }
+    if heading.contains("legal issues") || heading.contains("legal problems") {
+        return true;
+    }
+    let words: Vec<&str> = super::words(&heading).collect();
+    let any = |starts: &[&str]| {
+        words
+            .iter()
+            .any(|word| starts.iter().any(|start| word.starts_with(start)))
+    };
+    // Whole, since "antisemitism" begins with it.
+    any(&CHARGES) && !any(&OPPOSED) && !words.contains(&"anti")
 }
 
 struct Section<'a> {
@@ -163,6 +202,32 @@ mod tests {
             "An English band.\nThey formed in 1985."
         );
         assert_eq!(found.texts[0].licence.as_deref(), Some("CC BY-SA 4.0"));
+    }
+
+    #[test]
+    fn a_heading_names_a_controversy_only_where_it_is_the_artists_own() {
+        for heading in [
+            "Controversies",
+            "Legal issues",
+            "Antisemitism and Nazism",
+            "Abuse allegations",
+            "Racist comments",
+        ] {
+            assert!(controversial(heading), "{heading}");
+        }
+        for heading in [
+            "Politics",
+            "Public image",
+            "Anti-racist activism",
+            "Campaign against antisemitism",
+            "Sexual harassment allegations against Lars von Trier",
+            "Anti-racist work",
+            "Scandal",
+            "Assault and recovery",
+            "2009–2012: Third album, lawsuit and world tour",
+        ] {
+            assert!(!controversial(heading), "{heading}");
+        }
     }
 
     #[test]

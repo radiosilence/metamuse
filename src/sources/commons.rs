@@ -1,11 +1,11 @@
 //! Wikimedia Commons: photographs of an artist, each with its author and
-//! licence. The photograph and logo Wikidata chose come first, then the rest
-//! of the artist's category.
+//! licence. The photograph and logo Wikidata chose come first, then those of
+//! the artist's category, the files named after the artist before the others.
 
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 
-use super::{Answers, Source, Subject, filled, plain, wikimedia};
+use super::{Answers, Source, Subject, filled, plain, wikimedia, words};
 use crate::model::{Found, Image, ImageKind, Kind};
 use crate::net::Net;
 
@@ -62,7 +62,9 @@ impl Source for Commons {
                         ("gcmtype", "file"),
                         ("gcmlimit", "50"),
                     ];
-                    let pages = files(net, &query).await?;
+                    let mut pages = files(net, &query).await?;
+                    pages.retain(photographic);
+                    pages.sort_by_key(|p| !named_after(p, category));
                     for found in pages.iter().filter_map(|p| image(p, logo)) {
                         if !images.iter().any(|i| i.url == found.url) {
                             images.push(found);
@@ -93,6 +95,29 @@ async fn files(net: &Net, which: &[(&str, &str)]) -> Result<Vec<Value>, crate::n
         Value::Array(pages) => pages,
         _ => Vec::new(),
     })
+}
+
+/// Whether a file nobody chose is in a format photographs come in. A PNG in an
+/// artist's category is nearly always sheet music, a chart or a signature.
+fn photographic(page: &Value) -> bool {
+    matches!(
+        page["imageinfo"][0]["mime"].as_str(),
+        Some("image/jpeg" | "image/webp")
+    )
+}
+
+/// Whether the file's name holds the words of the category's, less any `(band)`
+/// after it. A file called something else is more often of a stage, a plaque or
+/// a sleeve.
+fn named_after(page: &Value, category: &str) -> bool {
+    let artist = category.split(" (").next().unwrap_or(category);
+    let (artist, title) = (
+        artist.to_lowercase(),
+        page["title"].as_str().unwrap_or_default().to_lowercase(),
+    );
+    let artist: Vec<&str> = words(&artist).collect();
+    let title: Vec<&str> = words(&title).collect();
+    !artist.is_empty() && title.windows(artist.len()).any(|run| run == artist)
 }
 
 /// `logo` is the file Wikidata says is one. Any other drawing in a category
@@ -170,6 +195,22 @@ mod tests {
         assert_eq!(kind("image/svg+xml", Some("X.jpg")), Some(ImageKind::Logo));
         assert_eq!(kind("image/png", Some("Y.png")), Some(ImageKind::Photo));
         assert_eq!(kind("image/svg+xml", None), None);
+    }
+
+    #[test]
+    fn charts_are_left_out_and_files_named_after_the_artist_come_first() {
+        let file = |title: &str, mime: &str| {
+            let mut page = page(mime, 600);
+            page["title"] = title.into();
+            page
+        };
+        assert!(!photographic(&file("File:Creep.png", "image/png")));
+        assert!(photographic(&file("File:Low.jpg", "image/jpeg")));
+        let live = file("File:low live 2011.jpg", "image/jpeg");
+        assert!(named_after(&live, "Low (band)"));
+        let stage = file("File:Yellow stage.jpg", "image/jpeg");
+        assert!(!named_after(&stage, "Low (band)"));
+        assert!(!named_after(&stage, "!!!"));
     }
 
     #[test]
