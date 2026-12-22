@@ -418,8 +418,9 @@ fn names(text: &str, publication: &str) -> bool {
 }
 
 fn surname(author: &str) -> Option<&str> {
-    author
-        .split_whitespace()
+    // "Kent, Nick", and "Sammy Davis, Jr.".
+    let name = author.split(',').next()?;
+    name.split_whitespace()
         .rfind(|word| !["Jr", "Jr.", "Sr", "Sr.", "II", "III"].contains(word))
 }
 
@@ -807,6 +808,19 @@ Dave Thomas Hilburn of the ''Los Angeles Times'' called it "a record of rare and
         let reviews = wikitext::reviews(source, "https://en.wikipedia.org/wiki/X");
         let given: Vec<bool> = reviews.iter().map(|r| r.excerpt.is_some()).collect();
         assert_eq!(given, [true, false]);
+    }
+
+    #[test]
+    fn a_surname_is_found_in_either_order() {
+        for (author, name) in [
+            ("Nick Kent", "Kent"),
+            ("Kent, Nick", "Kent"),
+            ("Sammy Davis, Jr.", "Davis"),
+            ("Sammy Davis Jr.", "Davis"),
+        ] {
+            assert_eq!(surname(author), Some(name));
+        }
+        assert_eq!(surname(""), None);
     }
 
     #[test]

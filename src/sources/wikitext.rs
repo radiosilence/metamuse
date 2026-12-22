@@ -91,9 +91,8 @@ fn works(source: &str) -> HashSet<String> {
         .flatten()
         .map(text)
         .collect();
-    let cited = refs(source).into_iter().filter_map(|r| r.content);
-    cited
-        .flat_map(templates)
+    // Short citations have the full ones in a list, outside any reference.
+    templates(source)
         .filter(|t| t.name.starts_with("cit"))
         .flat_map(|t| {
             let is_book = t.name == "cite book" || t.get("isbn").is_some();
@@ -749,10 +748,14 @@ mod tests {
             <ref>{{cite web|url=http://n.example|work=''[[NME]]''}}</ref>\
             <ref>{{cite magazine|periodical=The Wire}}</ref>\
             <ref>{{cite encyclopedia|encyclopedia=Grove Online}}</ref>\
-            <ref>{{cite book|title=The Rough Guide: Rock|publisher=Penguin}}</ref>";
+            <ref>{{cite book|title=The Rough Guide: Rock|publisher=Penguin}}</ref>{{sfn|Cavanagh|1997}}\
+            * {{cite magazine|last=Cavanagh|date=1997|magazine=Select}}";
         let mut works: Vec<String> = works(source).into_iter().collect();
         works.sort();
-        assert_eq!(works, ["Grove", "NME", "Penguin", "Rough Guide", "Wire"]);
+        assert_eq!(
+            works,
+            ["Grove", "NME", "Penguin", "Rough Guide", "Select", "Wire"]
+        );
     }
 
     #[test]
