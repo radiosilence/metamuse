@@ -72,6 +72,8 @@ A lookup returns what is known at once. `status` says how complete that is:
 | `AMBIGUOUS` | The name belongs, or may belong, to more than one; `candidates` lists up to ten, to be asked for by id, or none where there were too many to look through |
 | `NOT_FOUND` | No source knows it |
 
+An artist or album that is `READY` may still lack something because a source was down. `unavailable` names those sources, and only those that have never answered about it, since an earlier answer goes on being served. While it is empty, whatever a `READY` answer lacks is known by none of the sources. Otherwise ask again after six hours.
+
 `waitMs`, up to 10,000, holds the answer until it is complete or the time is up. Old data is served while its replacement is fetched. A request for up to 8 things goes ahead of larger ones, which are taken for a library being synced.
 
 `refresh: true` asks the sources again for anything they were not asked for in the last ten minutes. What is known is served as `PARTIAL` until they answer. An upgrade does the same for the sources it improves, so it needs no cache to be cleared.
@@ -107,6 +109,7 @@ A program that keeps its own copy of answers can ask which have changed, in plac
 |---|---|---|
 | Whatever is `PENDING` | After `retryAfterMs` | Past 5,000 new lookups in an hour, nothing is stored of what a caller asks |
 | Whatever is `PARTIAL` | Every day | A source that could not be reached may not be tried again until somebody asks |
+| Whatever is `READY` with something in `unavailable` | After six hours | The same, and a source that turns out to have nothing changes no answer |
 | A name or `releaseMbid` that is `NOT_FOUND` or `AMBIGUOUS` | Every two weeks | It is looked up again only when somebody asks, once that answer has expired |
 | Everything, in the way it was first asked about | Every month | What nobody has asked about for 90 days is no longer renewed, and is the first to make way |
 

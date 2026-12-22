@@ -138,6 +138,10 @@ struct Artist {
     controversies: Vec<Controversy>,
     /// The artist elsewhere, as MusicBrainz lists it.
     links: Vec<Link>,
+    /// Sources that could not be asked and have never answered, so what is missing
+    /// here may exist. They are tried again when this is next asked for after some
+    /// hours, `READY` or not.
+    unavailable: Vec<&'static str>,
 }
 
 #[derive(SimpleObject)]
@@ -156,6 +160,10 @@ struct Album {
     controversies: Vec<Controversy>,
     /// The album elsewhere, as MusicBrainz lists it.
     links: Vec<Link>,
+    /// Sources that could not be asked and have never answered, so what is missing
+    /// here may exist. They are tried again when this is next asked for after some
+    /// hours, `READY` or not.
+    unavailable: Vec<&'static str>,
 }
 
 impl From<Known> for Artist {
@@ -172,6 +180,7 @@ impl From<Known> for Artist {
             similar: all.similar,
             controversies: all.controversies,
             links: all.links,
+            unavailable: known.unavailable,
         }
     }
 }
@@ -189,6 +198,7 @@ impl From<Known> for Album {
             reviews: all.reviews,
             controversies: all.controversies,
             links: all.links,
+            unavailable: known.unavailable,
         }
     }
 }

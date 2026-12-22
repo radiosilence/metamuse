@@ -690,11 +690,26 @@ async fn a_failed_search_does_not_lose_the_photograph_wikidata_chose() {
         json!({"error": {"code": "badvalue", "info": "It cannot be searched."}}),
     );
     let answer = test.one(radiohead(), LONG).await;
-    let images = answer.found.expect("known").all.images;
-    let urls: Vec<&str> = images.iter().map(|i| i.url.as_str()).collect();
+    assert_eq!(answer.status, LookupStatus::Ready);
+    let known = answer.found.expect("known");
+    let urls: Vec<&str> = known.all.images.iter().map(|i| i.url.as_str()).collect();
     assert_eq!(urls, ["https://x/Chosen.jpg"]);
     // It is a failure still, and will be asked again.
     assert_eq!(test.outcome("commons_photographs").await, "failed");
+    assert_eq!(known.unavailable, ["commons_photographs"]);
+
+    test.sources
+        .on(&format!("{commons}?generator=search"), json!({}));
+    let expire = |c: &mut rusqlite::Connection| {
+        c.execute(
+            "UPDATE facts SET expires_at = 0 WHERE outcome = 'failed'",
+            [],
+        )
+    };
+    test.service.db.run(expire).await.unwrap();
+    let answer = test.one(radiohead(), LONG).await;
+    assert_eq!(answer.status, LookupStatus::Ready);
+    assert!(answer.found.expect("known").unavailable.is_empty());
 }
 
 #[tokio::test]
