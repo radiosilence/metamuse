@@ -1,6 +1,6 @@
 [package]
 name = "metamuse"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 description = "Music metadata from many sources, answered from one shared cache over GraphQL and MCP"
 repository = "https://github.com/radiosilence/metamuse"
