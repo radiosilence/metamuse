@@ -22,12 +22,15 @@ use crate::worker;
 /// Rounds of requests chosen at one look, which reads the whole table where
 /// most of it is up to date.
 const LOOK_FOR: usize = 100;
-/// Before looking again after finding nothing to do.
+/// After finding nothing to do, before looking again at the soonest, which is
+/// when something has changed.
 const LOOK_AGAIN: Duration = if cfg!(test) {
     Duration::from_millis(20)
 } else {
-    Duration::from_secs(10 * 60)
+    Duration::from_secs(60)
 };
+/// As `LOOK_AGAIN`, where nothing has. Answers expire all the same.
+const LOOK_ANYWAY: Duration = Duration::from_secs(10 * 60);
 /// Between one round and the next. Many need no request, and would otherwise
 /// keep the database busy.
 const BREATH: Duration = Duration::from_millis(50);
@@ -132,6 +135,8 @@ impl Idle {
     async fn ask(&mut self, service: &Service) -> anyhow::Result<Option<Asked>> {
         tokio::time::sleep(BREATH).await;
         self.net.spare(self.source.host()).await;
+        // From before looking, so that nothing answered meanwhile is missed.
+        let mut changes = service.changes.subscribe();
         let at = now();
         self.refused.retain(|(_, until)| *until > at);
         if self.chosen.is_empty() {
@@ -140,6 +145,7 @@ impl Idle {
         let asked = if self.chosen.is_empty() {
             let Some((artist, mbid)) = self.unlisted(service, at).await? else {
                 tokio::time::sleep(LOOK_AGAIN).await;
+                let _ = tokio::time::timeout(LOOK_ANYWAY, changes.changed()).await;
                 return Ok(None);
             };
             self.log.begins();

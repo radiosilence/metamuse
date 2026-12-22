@@ -4,5 +4,6 @@
 -- When MusicBrainz is next to be asked for an artist's other records.
 ALTER TABLE entities ADD COLUMN records_due INTEGER NOT NULL DEFAULT 0;
 
--- In the table itself `expires_at` comes after the whole of `body`.
-CREATE INDEX facts_expiry ON facts (entity_id, source, expires_at);
+-- In the table itself `expires_at` comes after the whole of `body`. By source
+-- first, since each looks for its own.
+CREATE INDEX facts_expiry ON facts (source, entity_id, expires_at);
