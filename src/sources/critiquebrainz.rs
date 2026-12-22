@@ -139,7 +139,17 @@ fn unlinked(text: &str) -> String {
     let mut rest = text;
     while let Some(middle) = rest.find("](") {
         let (before, after) = (&rest[..middle], &rest[middle + 2..]);
-        let (Some(open), Some(close)) = (before.rfind('['), after.find(')')) else {
+        // An address can have brackets of its own: `/wiki/Vespertine_(album)`.
+        let mut depth = 1;
+        let close = after.find(|c| {
+            depth += match c {
+                '(' => 1,
+                ')' => -1,
+                _ => 0,
+            };
+            depth == 0
+        });
+        let (Some(open), Some(close)) = (before.rfind('['), close) else {
             out.push_str(&rest[..middle + 2]);
             rest = after;
             continue;
@@ -235,7 +245,7 @@ mod tests {
             " > one two three"
         );
         assert_eq!(
-            unmarked("[Björk](http://x)[Low](http://y) ](z"),
+            unmarked("[Björk](http://x)[Low](http://y_(band)) ](z"),
             "BjörkLow ](z"
         );
     }

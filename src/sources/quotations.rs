@@ -98,7 +98,10 @@ fn paragraph(reviews: &mut [(Review, Keys)], text: &str, cited: &[Keys]) {
             .filter(|(review, _)| names(&said, &review.publication))
             .collect();
         // Which of two said it cannot be told, but one can have two reviews.
-        let publications: HashSet<_> = named.iter().map(|(r, _)| r.publication.clone()).collect();
+        let publications: HashSet<_> = named
+            .iter()
+            .map(|(review, _)| bare(&review.publication).to_string())
+            .collect();
         if publications.len() > 1 {
             continue;
         }
@@ -109,19 +112,22 @@ fn paragraph(reviews: &mut [(Review, Keys)], text: &str, cited: &[Keys]) {
             }
             review.excerpt = within
                 .iter()
-                .filter(|q| cites(&text[q.end..], keys, cited))
+                .filter(|q| cites(&text[q.start..], keys, cited))
                 .filter(|q| opinion(&text[sentence.start..q.start - 1], &text[(*q).clone()]))
-                .map(|q| text[q.clone()].trim_end_matches([' ', ',', ';', ':']))
-                .max_by_key(|quotation| quotation.len())
-                .map(|quotation| excerpt(quotation, EXCERPT));
+                .map(|q| text[q.clone()].replace(is_cited, ""))
+                .max_by_key(String::len)
+                .map(|quotation| {
+                    excerpt(quotation.trim_end_matches([' ', ',', ';', ':']), EXCERPT)
+                });
         }
     }
 }
 
-/// Whether the first citations after a quotation, which may come sentences
-/// later, are of what `keys` identify. One that is doubted cites nothing.
-fn cites(after: &str, keys: &Keys, cited: &[Keys]) -> bool {
-    let marks: Vec<char> = after
+/// Whether the first citations from the start of a quotation, which may come
+/// sentences later, are of what `keys` identify. One that is doubted cites
+/// nothing.
+fn cites(from: &str, keys: &Keys, cited: &[Keys]) -> bool {
+    let marks: Vec<char> = from
         .chars()
         .skip_while(|c| !is_cited(*c) && *c != UNREADABLE)
         .take_while(|c| is_cited(*c) || *c == UNREADABLE)
@@ -149,9 +155,10 @@ fn opinion(before: &str, quotation: &str) -> bool {
     // "Its list of", "in its flouting of", "the same mistake of": a part of
     // something else that the sentence says.
     let part = clause.trim_end().ends_with(" of");
+    let clause = clause.to_lowercase();
     let denied = clause.contains("n't")
         || clause.contains("n’t")
-        || words(clause).any(|word| {
+        || words(&clause).any(|word| {
             DENIALS.contains(&word) || word.starts_with("lack") || word.starts_with("avoid")
         });
     // After the title of a song it may be of that, and not of the record.
@@ -454,6 +461,12 @@ mod tests {
             said("<ref>{{cite web|url=http://stone.example/r}}</ref>"),
             found
         );
+        // Before the closing mark, where some put it.
+        let prose = r#"Mark Kemp of ''Rolling Stone'' said it was "a stunning piece of art rock.<ref>{{cite web|url=http://stone.example/r}}</ref>""#;
+        assert_eq!(
+            quoted(prose),
+            one("Rolling Stone", "a stunning piece of art rock.")
+        );
         // One citation can serve several sentences.
         let later = " He liked it.<ref>{{cite web|url=http://stone.example/r}}</ref>";
         assert_eq!(said(later), found);
@@ -526,6 +539,7 @@ mod tests {
             "He said that it didn't have ",
             "He liked it, in its flouting of ",
             "He put it on a list of ",
+            "Unlike the ",
             "He said it lacked \"tunes\" and ",
             "He liked the song \"Inertia Creeps\", saying it had ",
         ] {
