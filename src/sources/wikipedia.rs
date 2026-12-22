@@ -105,7 +105,7 @@ impl Source for Wikipedia {
     }
 
     fn revision(&self) -> i64 {
-        4
+        5
     }
 
     fn host(&self) -> &'static str {
