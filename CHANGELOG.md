@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.1
+
+### Changed
+
+- **The log says what was left out.** The warning for a source given up on for now names the artist or album it was about.
+
+### Fixed
+
+- **Names while MusicBrainz is busy.** Looking up an artist by name with album titles takes several searches, and one refusal used to begin them all again, so that few finished while MusicBrainz refused half of them. What was answered is now kept from one try to the next.
+
 ## 0.7.0
 
 ### Added
