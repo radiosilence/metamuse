@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0
+
+### Added
+
+- **Album descriptions beyond Wikipedia.** An album without a Wikipedia article is described by the start of its notes at Bandcamp or its text at TheAudioDB, with a link to the page. Artists without an article have TheAudioDB's text too.
+- **`refresh` on lookups.** `refresh: true` asks the sources again for anything they were not asked for in the last ten minutes.
+
+### Changed
+
+- **Upgrades replace old answers.** When a source is improved, what it said before, absences included, is served as incomplete until it has been asked again.
+
 ## 0.3.0
 
 ### Added
