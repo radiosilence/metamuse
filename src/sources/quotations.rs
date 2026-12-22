@@ -280,8 +280,8 @@ fn last_named(text: &str, publication: &str) -> Option<usize> {
             });
         !joined && !longer
     };
-    let mut found = text.match_indices(name).map(|(at, _)| at);
-    found.rfind(|at| !name.is_empty() && whole(*at))
+    let mut found = text.rmatch_indices(name).map(|(at, _)| at);
+    found.find(|at| !name.is_empty() && whole(*at))
 }
 
 fn surname(author: &str) -> Option<&str> {
