@@ -1,1 +1,1 @@
-- **One-line biographies.** Where the opening of an artist's Wikipedia article is under 300 characters, the biography goes on with the first section written as prose, such as "History".
+- **One-line biographies.** Where the opening of an artist's Wikipedia article is under 300 characters, the biography goes on with the prose of the sections after it, such as "History".

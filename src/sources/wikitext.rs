@@ -257,13 +257,13 @@ fn rating(cell: &str) -> (Option<String>, Option<f64>, Option<f64>) {
         }
         None => {
             let printed = text(cell);
-            // `(5.1/10)`, but not `(A) or (B)`.
+            // `(5.1/10)`, but not `(A) or (B)`, nor the year in `(1998)`.
             let inner = printed
                 .strip_prefix('(')
                 .and_then(|rest| rest.strip_suffix(')'))
                 .filter(|inner| match inner.split_once(')') {
                     Some((before, _)) => before.contains('('),
-                    None => true,
+                    None => inner.parse::<f64>().is_err(),
                 });
             inner.map_or(printed.as_str(), str::trim).to_string()
         }
@@ -829,6 +829,7 @@ mod tests {
             ("(Positive)", "Positive", None, None),
             ("(mixed (at first))", "mixed (at first)", None, None),
             ("(A) or (B)", "(A) or (B)", None, None),
+            ("{{unknown|4}} (1998)", "(1998)", None, None),
             ("8.1/10 (1998)", "8.1/10 (1998)", Some(8.1), Some(10.0)),
         ] {
             assert_eq!(rating(cell), (Some(printed.into()), score, best), "{cell}");

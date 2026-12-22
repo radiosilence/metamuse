@@ -15,7 +15,7 @@ use futures_util::future::BoxFuture;
 use serde_json::Value;
 
 use super::wikitext::Noted;
-use super::{Answers, Source, Subject, bare, holds, wikimedia, wikitext, words};
+use super::{Answers, Source, Subject, bare, holds, quotations, wikimedia, wikitext, words};
 use crate::model::{Controversy, Found, Kind, Text, fold};
 use crate::net::{FetchError, Net};
 
@@ -25,6 +25,10 @@ const NAME: &str = "Wikipedia";
 const BRIEF: usize = 300;
 /// A biography that goes on from its opening stops before it is longer.
 const BIOGRAPHY: usize = 1500;
+/// A shorter line is not a paragraph, and one without its full stop has to be
+/// longer to be one.
+const SENTENCE: usize = 40;
+const UNENDED: usize = 80;
 /// How the heading of a section of lists or notes ends: "Band members", "See
 /// also".
 const LISTS: [&str; 16] = [
@@ -180,55 +184,103 @@ fn opening(page: &Value) -> Option<String> {
     (!opening.is_empty()).then_some(opening)
 }
 
-/// The opening of an artist's article and, where it is brief, whole paragraphs
-/// from the first of its sections that is written as prose. A controversy is
-/// given as one, and not here.
+/// The opening of an artist's article and, where it is brief, the paragraphs of
+/// the sections after it until it no longer is. The section that gets it there
+/// goes on for as long as there is room. A controversy is given as one, and not
+/// here.
 fn biography(page: &Value) -> Option<String> {
+    let length = |text: &str| text.chars().count();
     let sections = sections(page["extract"].as_str()?);
     let mut told = sections.first()?.text.clone();
-    if told.chars().count() < BRIEF {
-        let headings: Vec<_> = sections.iter().map(|s| (s.level, s.heading)).collect();
-        let disputed = disputed(&headings);
-        let numbered: Vec<_> = sections.iter().enumerate().skip(1).collect();
-        let listed = |section: &Section| {
-            let heading = section.heading.to_lowercase();
-            !chapter(&heading) && LISTS.iter().any(|end| heading.ends_with(end))
-        };
-        let first = numbered
-            .chunk_by(|_, (_, next)| next.level > 2)
-            .filter(|section| !listed(section[0].1))
-            .map(|section| {
-                section
-                    .iter()
-                    .filter(|(_, part)| !listed(part))
-                    .filter(|(i, _)| !disputed.iter().any(|range| range.contains(i)))
-                    .flat_map(|(_, part)| part.text.lines())
-                    .filter(|line| is_prose(line))
-                    .collect::<Vec<_>>()
-            })
-            .find(|paragraphs| !paragraphs.is_empty());
-        for (i, paragraph) in first.into_iter().flatten().enumerate() {
-            if i > 0 && told.chars().count() + paragraph.chars().count() > BIOGRAPHY {
-                break;
-            }
-            if !told.is_empty() {
+    let headings: Vec<_> = sections.iter().map(|s| (s.level, s.heading)).collect();
+    let disputed = disputed(&headings);
+    let numbered: Vec<_> = sections.iter().enumerate().skip(1).collect();
+    for section in numbered.chunk_by(|_, (_, next)| next.level > 2) {
+        if length(&told) >= BRIEF {
+            break;
+        }
+        if listed(section[0].1.heading) {
+            continue;
+        }
+        let paragraphs = section
+            .iter()
+            .filter(|(_, part)| !listed(part.heading))
+            .filter(|(i, _)| !disputed.iter().any(|range| range.contains(i)))
+            .flat_map(|(_, part)| paragraphs(&part.text));
+        for paragraph in paragraphs {
+            let room = BIOGRAPHY.saturating_sub(length(&told));
+            let fits = length(paragraph) <= room;
+            let more = if fits {
+                paragraph
+            } else if length(&told) < BRIEF {
+                beginning(paragraph, room)
+            } else {
+                ""
+            };
+            if !told.is_empty() && !more.is_empty() {
                 told.push('\n');
             }
-            told.push_str(paragraph);
+            told.push_str(more);
+            if !fits {
+                break;
+            }
         }
     }
     (!told.is_empty()).then_some(told)
 }
 
-/// Whether a line of an article's plain text is a paragraph, and not an item of
-/// a list, what introduces one, or a quotation set apart from the name of who
-/// said it.
+/// Whether a heading names nothing but lists and notes. The chapter "2002–2004:
+/// New members" is neither.
+fn listed(heading: &str) -> bool {
+    let heading = heading.to_lowercase();
+    let items = items(&heading);
+    !items.is_empty()
+        && !chapter(&heading)
+        && items
+            .iter()
+            .all(|item| LISTS.iter().any(|end| item.trim().ends_with(end)))
+}
+
+/// The lines of a section's plain text that are paragraphs of its own words.
+/// Items of lists are not, nor what introduces them, nor quotations set apart,
+/// which have marks around them or a line after them with a dash and a name.
+fn paragraphs(text: &str) -> impl Iterator<Item = &str> {
+    let dashed = |line: &str| line.starts_with(['—', '–', '-']);
+    let next = text.lines().skip(1).map(Some).chain([None]);
+    text.lines()
+        .zip(next)
+        .filter(move |(line, next)| is_prose(line) && !dashed(line) && !next.is_some_and(dashed))
+        .map(|(line, _)| line)
+}
+
 fn is_prose(line: &str) -> bool {
-    let quoted = line.starts_with(['"', '“']) && line.ends_with(['"', '”']);
+    let marks = ['"', '“', '”'];
+    // Marks inside these are of a quotation in it where the first opens one.
+    let quoted = line
+        .strip_prefix(marks)
+        .and_then(|rest| rest.strip_suffix(marks))
+        .is_some_and(|inner| {
+            let first = inner.split_once(marks);
+            first.is_none_or(|(before, _)| before.ends_with([' ', '(']))
+        });
     let ended = line
         .trim_end_matches(['"', '”', '\'', ')', ']', ' '])
         .ends_with(['.', '!', '?', '…']);
-    ended && !quoted
+    let length = line.chars().count();
+    // "Ann (born 1951) – voice, guitar" can be long.
+    let unended = length >= UNENDED && !line.ends_with(':') && !line.contains(" – ");
+    !quoted && ((ended && length >= SENTENCE) || unended)
+}
+
+/// The sentences at the start of a paragraph that fit in so many characters.
+fn beginning(paragraph: &str, room: usize) -> &str {
+    let quoted = quotations::quotations(paragraph).unwrap_or_default();
+    let end = quotations::sentences(paragraph, &quoted)
+        .into_iter()
+        .map(|sentence| sentence.end)
+        .take_while(|end| paragraph[..*end].chars().count() <= room)
+        .last();
+    &paragraph[..end.unwrap_or_default()]
 }
 
 /// The sections of an article that are about controversies.
@@ -452,12 +504,7 @@ fn controversial(heading: &str, above: &[&str]) -> bool {
             begins(item, &["conviction"]) && words(item).any(|word| CRIMES.contains(&word));
         !opposed && (begins(item, &["lawsuit"]) || (convicted && !killed))
     };
-    let items: Vec<&str> = heading
-        .split(',')
-        .flat_map(|part| part.split(" and "))
-        .flat_map(|part| part.split(" & "))
-        .filter(|item| !item.trim().is_empty())
-        .collect();
+    let items = items(&heading);
     match items.len() {
         0 => false,
         1 | 2 if items.iter().any(|item| dispute(item)) => true,
@@ -467,6 +514,16 @@ fn controversial(heading: &str, above: &[&str]) -> bool {
 
 fn begins(text: &str, starts: &[&str]) -> bool {
     words(text).any(|word| starts.iter().any(|start| word.starts_with(start)))
+}
+
+/// The things a heading lists.
+fn items(heading: &str) -> Vec<&str> {
+    heading
+        .split(',')
+        .flat_map(|part| part.split(" and "))
+        .flat_map(|part| part.split(" & "))
+        .filter(|item| !item.trim().is_empty())
+        .collect()
 }
 
 /// Whether a heading is a chapter of a career: "2009–2012: Third album, lawsuit
@@ -543,48 +600,103 @@ mod tests {
         assert_eq!(found.texts[0].licence.as_deref(), Some("CC BY-SA 4.0"));
     }
 
-    #[test]
-    fn a_brief_opening_goes_on_with_the_first_section_of_prose() {
-        let told = |extract: &str| {
-            let found = article(&page("Band", extract), Kind::Artist).expect("an article");
-            found.texts.into_iter().next().map(|text| text.text)
-        };
-        let lists = "An English band.\n== Members ==\nAnn sang.\n== Discography ==\nFirst (1999)";
-        assert_eq!(told(lists).as_deref(), Some("An English band."));
-        // The words are in the subsections, among lists and a controversy.
-        let history = "== History ==\n=== Formation ===\nThey met in Leeds.\nThe band was:\nAnn – voice\n\
-            === Members ===\nBob left.\n=== Flag controversy ===\nIt was burnt.\n\
-            === Line-up changes ===\n\"We carry on.\"\n— Bob\nThey \"parted\" (in 2001.)\n\
-            === 2002–2004: New members ===\nCat joined.\n== Style ==\nLoud.";
-        assert_eq!(
-            told(&format!("{lists}\n{history}")).as_deref(),
-            Some("An English band.\nThey met in Leeds.\nThey \"parted\" (in 2001.)\nCat joined.")
-        );
-        // An opening that says enough is left alone.
-        let long = "They played. ".repeat(24);
-        assert_eq!(
-            told(&format!("{long}\n{history}")).as_deref(),
-            Some(long.trim())
-        );
-        // An album's is a description however short it is.
-        let album = article(&page("Album", &format!("{lists}\n{history}")), Kind::Album);
-        assert_eq!(album.expect("an article").texts[0].text, "An English band.");
+    const FORMED: &str = "They met at a school in Leeds, and played there.";
+    const PARTED: &str = "They \"parted\" after a last tour of the north (in 2001.)";
+    const JOINED: &str = "Cat joined from another band of theirs in 2002.";
+
+    /// The lines of the biography in an article on an artist.
+    fn told(extract: &str) -> Vec<String> {
+        let found = article(&page("Band", extract), Kind::Artist).expect("an article");
+        found.texts[0].text.lines().map(String::from).collect()
     }
 
     #[test]
-    fn a_biography_stops_at_a_paragraph() {
-        let paragraph = |c: &str, len: usize| format!("{}.", c.repeat(len - 1));
-        let told = |lengths: [usize; 3]| {
-            let [a, b, c] = lengths;
-            let (a, b, c) = (paragraph("a", a), paragraph("b", b), paragraph("c", c));
-            let extract = format!("A band.\n== History ==\n{a}\n{b}\n{c}");
-            let text = biography(&page("Band", &extract)).expect("a biography");
-            text.lines().map(str::len).collect::<Vec<_>>()
+    fn a_brief_opening_goes_on_until_it_is_not() {
+        let history = format!(
+            "== Members ==\n{JOINED}\n== Discography ==\n=== Notes on it ===\n{JOINED}\n\
+             == Name ==\n{FORMED}\n== History ==\n=== Flag controversy ===\n{JOINED}\n\
+             === Line-up changes ===\n{PARTED}\n=== 2002–2004: New members ===\n{JOINED}"
+        );
+        let brief = format!("A band.\n{history}");
+        assert_eq!(told(&brief), ["A band.", FORMED, PARTED, JOINED]);
+        // One that says enough is left alone.
+        let long = "They played. ".repeat(24);
+        assert_eq!(told(&format!("{long}\n{history}")), [long.trim()]);
+        // And so is an album's, however short.
+        let album = article(&page("Album", &brief), Kind::Album).expect("an article");
+        assert_eq!(album.texts[0].text, "A band.");
+    }
+
+    #[test]
+    fn a_biography_stops_at_a_paragraph_once_it_is_not_brief() {
+        let lengths = |paragraphs: &[usize]| {
+            let paragraphs: Vec<_> = paragraphs
+                .iter()
+                .map(|len| format!("{}.", "a".repeat(len - 1)))
+                .collect();
+            let extract = format!(
+                "A band.\n== History ==\n{}\n== Style ==\n{FORMED}",
+                paragraphs.join("\n")
+            );
+            told(&extract).iter().map(String::len).collect::<Vec<_>>()
         };
-        assert_eq!(told([600, 600, 600]), [7, 600, 600]);
-        assert_eq!(told([600, 200, 600]), [7, 600, 200, 600]);
-        // The first is never cut, nor left out for its length.
-        assert_eq!(told([2000, 10, 10]), [7, 2000]);
+        assert_eq!(lengths(&[600, 600, 600]), [7, 600, 600]);
+        assert_eq!(lengths(&[600, 200, 600]), [7, 600, 200, 600]);
+        assert_eq!(lengths(&[100, 100]), [7, 100, 100, FORMED.len()]);
+        // Still brief, so what does not fit is cut at a sentence.
+        let sentence = "He met R. Kelly in St. Ives and said \"No. Never.\" to him. ";
+        let extract = format!(
+            "A band.\n== History ==\n{FORMED}\n{}\n{JOINED}",
+            sentence.repeat(40)
+        );
+        let told = told(&extract);
+        assert_eq!((told.len(), told[1].as_str()), (3, FORMED));
+        assert!(told[2].ends_with("to him."), "{}", told[2]);
+        assert!((1400..1500).contains(&told.join("\n").len()));
+    }
+
+    #[test]
+    fn a_heading_is_of_lists_only_where_all_of_it_is() {
+        for heading in [
+            "Band members",
+            "Awards and nominations",
+            "Notes & references",
+        ] {
+            assert!(listed(heading), "{heading}");
+        }
+        for heading in [
+            "",
+            "History and members",
+            "Background and line-up",
+            // Its lists are told by their lines, and some of these are prose.
+            "Albums",
+            "2002–2004: New members",
+        ] {
+            assert!(!listed(heading), "{heading}");
+        }
+    }
+
+    #[test]
+    fn a_paragraph_is_told_from_an_item_and_from_a_quotation() {
+        let unended = "On 18 April 2011 The Ultra Girls released their debut UK single \"Girls Will Be Girls\"";
+        let titled =
+            "\"Girls Will Be Girls\" was their first single, and a critic called it \"no hit.\"";
+        for line in [FORMED, PARTED, unended, titled] {
+            assert_eq!(paragraphs(line).collect::<Vec<_>>(), [line]);
+        }
+        for line in [
+            "Help!",
+            "Ann (born 1951) – voice, guitar, violin, bowed psaltery, dulcimer, bones and English concertina",
+            "The members of the band, who were drawn from others in and around the city of Leeds, were:",
+            "\"Every track is a warm breeze to counter the chill of daily life.\"",
+            "“We called it \"Help\" because we needed some, and nobody came.”",
+        ] {
+            assert_eq!(paragraphs(line).count(), 0, "{line}");
+        }
+        // The words of whoever the next line names.
+        let text =
+            format!("{FORMED}\n{JOINED}\n— Ann, to a magazine in the spring of 2002.\n{PARTED}");
+        assert_eq!(paragraphs(&text).collect::<Vec<_>>(), [FORMED, PARTED]);
     }
 
     #[test]

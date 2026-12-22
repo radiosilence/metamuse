@@ -99,7 +99,7 @@ Over GET, a complete answer carries an `ETag` and a `Cache-Control` that runs un
 | iTunes | Previews of an artist's music videos, as MP4 |
 | CritiqueBrainz | Reviews under Creative Commons licences, in full |
 
-A biography from Wikipedia is the opening of the artist's article. Where that is under 300 characters, as it often is for little-known bands, the first section written as prose follows it, up to about 1,500 characters in whole paragraphs.
+A biography from Wikipedia is the opening of the artist's article. Where that is under 300 characters, as it often is for little-known bands, the prose of the sections after it is added until it no longer is, to the end of a section or about 1,500 characters.
 
 A controversy is a section of the artist's Wikipedia article, or the opening of an article of its own, under Wikipedia's heading. It is included only where that heading says what it is: a chapter of a career that mentions one among other things is left out, so an artist without any here may still have had some.
 
