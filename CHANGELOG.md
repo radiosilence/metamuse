@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.1
+
+### Fixed
+
+- **Reviews linked beside their score lead to the review.** Older Wikipedia articles write a score as `8/10 [address link]`. The address was given as part of the score, and the review linked to the article. Robert Christgau's marks, which were left out, are given too. Wikipedia's answers are asked for again.
+
 ## 0.9.0
 
 ### Added
