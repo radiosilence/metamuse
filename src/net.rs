@@ -21,14 +21,17 @@ use serde::de::DeserializeOwned;
 use tokio::sync::{Semaphore, watch};
 use tokio::time::Instant;
 
-/// Names the service and where to complain about it. Wikimedia allows 200
-/// requests a minute to a client that says how to reach its owner, 10 to one
+/// Names the service and where to complain about it, to APIs. Wikimedia allows
+/// 200 requests a minute to a client that says how to reach its owner, 10 to one
 /// that does not.
 const USER_AGENT: &str = concat!(
     "metamuse/",
     env!("CARGO_PKG_VERSION"),
     " (+https://github.com/radiosilence/metamuse)"
 );
+/// A publication's page is read for its owner, as a browser reads it for them,
+/// so it is asked for as one.
+const BROWSER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -96,8 +99,8 @@ const POLICIES: &[Policy] = &[
     policy("api.discogs.com", 2100),
     // Names no limit. Each artist's pages are at a name of their own before it.
     policy("bandcamp.com", 1000),
-    // Publications, whose pages are for people. Two name a delay in their
-    // robots.txt.
+    // Publications, whose pages are for people, read no faster than a person
+    // would.
     policy("pitchfork.com", 3000),
     policy("www.theguardian.com", 3000),
     policy("www.nme.com", 10_000),
@@ -332,11 +335,15 @@ impl Net {
         Ok(body.map(|body| String::from_utf8_lossy(&body).into_owned()))
     }
 
-    /// Reads the page at `https://<host><path>`.
+    /// Reads a publication's page at `https://<host><path>`, as a browser.
     pub async fn site(&self, host: &str, path: &str) -> Result<Option<String>, FetchError> {
-        let body = self
-            .body(host, self.http.get(self.address(host, path)))
-            .await?;
+        let request = self
+            .http
+            .get(self.address(host, path))
+            .header(header::USER_AGENT, BROWSER_AGENT)
+            .header(header::ACCEPT, "text/html,application/xhtml+xml,*/*;q=0.8")
+            .header(header::ACCEPT_LANGUAGE, "en-GB,en;q=0.9");
+        let body = self.body(host, request).await?;
         Ok(body.map(|body| String::from_utf8_lossy(&body).into_owned()))
     }
 

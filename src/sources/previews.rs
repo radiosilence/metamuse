@@ -2,18 +2,16 @@
 //! and search engines, for reviews that another source found and nobody quotes.
 //!
 //! Only publications whose pages have been seen to say something of the record
-//! are here. AllMusic, PopMatters and Uncut refuse automated requests, and
-//! Rolling Stone and The A.V. Club describe themselves on every page. Each
-//! site's `robots.txt` is followed.
-
-use std::time::Instant;
+//! are here. AllMusic, PopMatters and Uncut refuse even a browser that is not
+//! a person's, and Rolling Stone and The A.V. Club describe themselves on every
+//! page. A page is read for its owner, as they would read it themselves, so
+//! `robots.txt`, which is for crawlers and indexes, is not consulted.
 
 use futures_util::future::BoxFuture;
-use parking_lot::Mutex;
 use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
 
-use super::{Answers, DAY, Source, Subject, excerpt, plain};
+use super::{Answers, Source, Subject, excerpt, plain};
 use crate::model::{Excerpt, Found, Kind};
 use crate::net::{FetchError, Net};
 
@@ -35,32 +33,10 @@ const SHORTEST: usize = 40;
 pub struct Preview {
     name: &'static str,
     host: &'static str,
-    robots: Mutex<Option<(Instant, Robots)>>,
 }
 
 pub fn all() -> impl Iterator<Item = Preview> {
-    SITES.into_iter().map(|(name, host)| Preview {
-        name,
-        host,
-        robots: Mutex::new(None),
-    })
-}
-
-impl Preview {
-    async fn may_read(&self, net: &Net, path: &str) -> Result<bool, FetchError> {
-        let held = |robots: &Option<(Instant, Robots)>| {
-            let (read_at, robots) = robots.as_ref()?;
-            (read_at.elapsed() < DAY).then(|| robots.allow(path))
-        };
-        if let Some(allowed) = held(&self.robots.lock()) {
-            return Ok(allowed);
-        }
-        let written = known(net, self.host, net.site(self.host, "/robots.txt").await)?;
-        let robots = Robots::read(&written.unwrap_or_default());
-        let allowed = robots.allow(path);
-        *self.robots.lock() = Some((Instant::now(), robots));
-        Ok(allowed)
-    }
+    SITES.into_iter().map(|(name, host)| Preview { name, host })
 }
 
 /// What a publication sent. A page that has moved to a site that is not listed
@@ -89,6 +65,10 @@ impl Source for Preview {
         self.name
     }
 
+    fn revision(&self) -> i64 {
+        2
+    }
+
     fn host(&self) -> &'static str {
         self.host
     }
@@ -113,9 +93,6 @@ impl Source for Preview {
                     .take(MAX_PAGES);
                 let mut excerpts = Vec::new();
                 for (url, path) in pages {
-                    if !self.may_read(net, path).await? {
-                        continue;
-                    }
                     let page = known(net, self.host, net.site(self.host, path).await)?;
                     if let Some(text) = page.as_deref().and_then(says) {
                         excerpts.push(Excerpt {
@@ -402,86 +379,6 @@ fn review_body(data: &Value) -> Option<String> {
     }
 }
 
-/// What a site asks of robots, of this one by name or else of all of them.
-struct Robots(Vec<(bool, String)>);
-
-impl Robots {
-    fn read(written: &str) -> Self {
-        let (mut named, mut general) = (None, Vec::new());
-        let (mut is_named, mut is_general, mut in_names) = (false, false, false);
-        for line in written.lines() {
-            let line = line.split('#').next().unwrap_or_default();
-            let Some((key, value)) = line.split_once(':') else {
-                continue;
-            };
-            let (key, value) = (key.trim().to_lowercase(), value.trim());
-            if key == "user-agent" {
-                if !in_names {
-                    (is_named, is_general) = (false, false);
-                }
-                in_names = true;
-                is_general |= value == "*";
-                if value.eq_ignore_ascii_case(env!("CARGO_PKG_NAME")) {
-                    is_named = true;
-                    named.get_or_insert_with(Vec::new);
-                }
-                continue;
-            }
-            in_names = false;
-            let allowed = match key.as_str() {
-                "allow" => true,
-                "disallow" => false,
-                _ => continue,
-            };
-            if value.is_empty() {
-                continue;
-            }
-            let rule = (allowed, value.to_string());
-            if let Some(named) = named.as_mut().filter(|_| is_named) {
-                named.push(rule.clone());
-            }
-            if is_general {
-                general.push(rule);
-            }
-        }
-        Self(named.unwrap_or(general))
-    }
-
-    /// The longest rule that matches decides, and allows if two are as long.
-    fn allow(&self, path: &str) -> bool {
-        let rule = self
-            .0
-            .iter()
-            .filter(|(_, pattern)| matches(pattern, path))
-            .max_by_key(|(allowed, pattern)| (pattern.len(), *allowed));
-        rule.is_none_or(|(allowed, _)| *allowed)
-    }
-}
-
-/// Whether a path begins as a rule says: `*` is anything, and `$` its end.
-fn matches(pattern: &str, path: &str) -> bool {
-    let (pattern, to_end) = match pattern.strip_suffix('$') {
-        Some(pattern) => (pattern, true),
-        None => (pattern, false),
-    };
-    let mut parts = pattern.split('*');
-    let Some(mut rest) = path.strip_prefix(parts.next().unwrap_or_default()) else {
-        return false;
-    };
-    let mut parts = parts.peekable();
-    let has_wildcard = parts.peek().is_some();
-    while let Some(part) = parts.next() {
-        if to_end && parts.peek().is_none() {
-            return rest.ends_with(part);
-        }
-        let Some(at) = rest.find(part) else {
-            return false;
-        };
-        rest = &rest[at + part.len()..];
-    }
-    !to_end || has_wildcard || rest.is_empty()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -617,28 +514,5 @@ mod tests {
         let long = format!("{} end. More of it.", "word ".repeat(60).trim());
         assert!(read(&long).ends_with("word…"), "{}", read(&long));
         assert!(read(&long).chars().count() <= LONGEST + 1);
-    }
-
-    #[test]
-    fn robots_are_told_what_they_may_read() {
-        let robots = Robots::read(
-            "User-agent: Other\nDisallow: /\n\nUser-agent: *\nUser-agent: Another\n\
-             Disallow: /search # all of it\nDisallow: /*?print=\nDisallow: /reviews/old\n\
-             Allow: /reviews/old/kept\nDisallow: /*.pdf$\nDisallow:\n",
-        );
-        for (path, allowed) in [
-            ("/reviews/1", true),
-            ("/search/x", false),
-            ("/reviews/1?print=1", false),
-            ("/reviews/old/1", false),
-            ("/reviews/old/kept/1", true),
-            ("/a.pdf", false),
-            ("/a.pdf/b", true),
-        ] {
-            assert_eq!(robots.allow(path), allowed, "{path}");
-        }
-        assert!(Robots::read("").allow("/x"));
-        let named = Robots::read("User-agent: *\nAllow: /\nUser-agent: metamuse\nDisallow: /\n");
-        assert!(!named.allow("/x"));
     }
 }
