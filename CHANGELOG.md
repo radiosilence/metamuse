@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.2
+
+### Internal
+
+- **Renovate alone updates dependencies.** Dependabot opened the same updates beside it.
+
 ## 0.11.1
 
 ### Changed
