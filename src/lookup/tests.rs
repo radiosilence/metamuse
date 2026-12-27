@@ -458,11 +458,11 @@ async fn a_caller_past_its_allowance_is_put_off_and_others_are_not() {
     let new = |n: usize| Work::NewRef(artist(&n.to_string()));
     let mut work: Vec<Work> = (0..ALLOWANCE as usize + 10).map(new).collect();
     work.push(Work::TouchRef(1));
-    let greedy = Caller::new("203.0.113.1".parse().unwrap());
+    let greedy = Caller::new("203.0.113.1".parse().unwrap(), false);
     test.service.allow(greedy, &mut work);
     assert_eq!(work.len(), ALLOWANCE as usize + 1);
     let mut work = vec![new(1)];
-    let other = Caller::new("203.0.113.2".parse().unwrap());
+    let other = Caller::new("203.0.113.2".parse().unwrap(), false);
     test.service.allow(other, &mut work);
     assert_eq!(work.len(), 1);
 }
@@ -473,7 +473,7 @@ async fn a_newcomer_is_served_however_many_callers_there_are() {
     let new = || vec![Work::NewRef(artist("Low"))];
     for n in 0..=MAX_CALLERS as u32 {
         let mut work = new();
-        let caller = Caller::new(std::net::Ipv4Addr::from(n).into());
+        let caller = Caller::new(std::net::Ipv4Addr::from(n).into(), false);
         test.service.allow(caller, &mut work);
         assert_eq!(work.len(), 1, "caller {n} was refused");
     }
@@ -756,7 +756,7 @@ async fn articles_on_an_artist_are_read_until_one_has_a_controversy() {
 
 #[test]
 fn one_household_is_one_caller() {
-    let caller = |a: &str| Caller::new(a.parse().unwrap());
+    let caller = |a: &str| Caller::new(a.parse().unwrap(), false);
     assert_eq!(
         caller("2001:db8:1:200::1"),
         caller("2001:db8:1:2ff:ffff::9")

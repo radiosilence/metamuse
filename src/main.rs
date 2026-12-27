@@ -45,7 +45,8 @@ enum Command {
         #[arg(long, env = "BEHIND_PROXY")]
         behind_proxy: bool,
         /// A second address, for a proxy that publishes this: every request to
-        /// it needs the key, and its callers' addresses are the proxy's word
+        /// it is logged and needs the key, and its callers' addresses are the
+        /// proxy's word
         #[arg(long, env = "PUBLIC_BIND_ADDR", requires = "public_key")]
         public_bind: Option<SocketAddr>,
         /// What requests to the public address carry, as a bearer token
@@ -56,6 +57,10 @@ enum Command {
             requires = "public_bind"
         )]
         public_key: Option<String>,
+        /// Answer requests without the key at the public address too, for anything
+        /// but `changes`, which says what others asked about
+        #[arg(long, env = "PUBLIC_OPEN", requires = "public_bind")]
+        public_open: bool,
         /// Percent of each source's pace spent on improving what is held while
         /// nobody asks for anything. 0 switches that off
         #[arg(long, env = "IDLE_PERCENT", default_value_t = 25,
@@ -124,6 +129,7 @@ async fn run(cli: Cli) -> Result<()> {
             behind_proxy,
             public_bind,
             public_key,
+            public_open,
             idle_percent,
             store,
         } => {
@@ -135,16 +141,20 @@ async fn run(cli: Cli) -> Result<()> {
                 behind_proxy,
                 // A proxy passes on the name it is reached by.
                 any_host: behind_proxy || !bind.ip().is_loopback(),
-                key: None,
+                access: server::Access::Anybody,
             };
             let (stopping, stopped) = tokio::sync::watch::channel(false);
             let mut serving = tokio::task::JoinSet::new();
             serving.spawn(listen(bind, schema.clone(), options, stopped.clone()).await?);
-            if let Some(bind) = public_bind {
+            if let Some((bind, key)) = public_bind.zip(public_key) {
                 let options = server::Options {
                     behind_proxy: true,
                     any_host: true,
-                    key: public_key.map(Into::into),
+                    access: if public_open {
+                        server::Access::Open(key.into())
+                    } else {
+                        server::Access::Key(key.into())
+                    },
                 };
                 serving.spawn(listen(bind, schema, options, stopped).await?);
             }

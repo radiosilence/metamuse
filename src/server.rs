@@ -1,9 +1,9 @@
 //! HTTP: GraphQL at `/graphql`, MCP at `/mcp`, and `/healthz`.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::error_handling::HandleErrorLayer;
 use axum::extract::{ConnectInfo, Query, Request, State};
@@ -43,8 +43,19 @@ pub struct Options {
     /// page could otherwise reach it by rebinding its own name, unless a proxy
     /// is what connects.
     pub any_host: bool,
-    /// What a request must carry as `Authorization: Bearer`, if anything.
-    pub key: Option<Arc<str>>,
+    pub access: Access,
+}
+
+/// Who may ask.
+#[derive(Clone, Default)]
+pub enum Access {
+    /// Whoever can connect, all of whom are trusted.
+    #[default]
+    Anybody,
+    /// Whoever sends this as `Authorization: Bearer`.
+    Key(Arc<str>),
+    /// Strangers as well, who are not told what others asked about.
+    Open(Arc<str>),
 }
 
 pub fn router(schema: MusicSchema, options: Options) -> Router {
@@ -65,17 +76,10 @@ pub fn router(schema: MusicSchema, options: Options) -> Router {
         Arc::new(LocalSessionManager::default()),
         config,
     );
-    let key = options.key;
     Router::new()
         .route("/graphql", get(graphql_get).post(graphql_post))
         .with_state(schema)
         .nest_service("/mcp", mcp)
-        .layer(middleware::from_fn(move |request, next| {
-            identify(options.behind_proxy, request, next)
-        }))
-        .layer(middleware::from_fn(move |request, next| {
-            authorise(key.clone(), request, next)
-        }))
         .layer(
             ServiceBuilder::new()
                 .layer(HandleErrorLayer::new(|_: BoxError| async {
@@ -94,28 +98,63 @@ pub fn router(schema: MusicSchema, options: Options) -> Router {
                 .layer(RequestBodyLimitLayer::new(MAX_BODY))
                 .layer(CatchPanicLayer::new()),
         )
+        // Outside the limits, so that what they refuse is logged.
+        .layer(middleware::from_fn(move |request, next| {
+            admit(options.clone(), request, next)
+        }))
         // Outside the limit, so that a busy server is not restarted for it.
         .route("/healthz", get(|| async { "ok" }))
         .layer(CompressionLayer::new())
 }
 
-async fn authorise(key: Option<Arc<str>>, request: Request, next: Next) -> Response {
-    let Some(key) = key else {
-        return next.run(request).await;
+/// Works out who is asking and whether they may. Where there is a key, the
+/// address was published, so what comes of each request is logged.
+async fn admit(options: Options, mut request: Request, next: Next) -> Response {
+    let address = address(options.behind_proxy, &request);
+    let key = match &options.access {
+        Access::Anybody => {
+            let caller = address.map_or_else(Caller::local, |a| Caller::new(a, true));
+            request.extensions_mut().insert(caller);
+            return next.run(request).await;
+        }
+        Access::Key(key) | Access::Open(key) => key,
     };
-    let given = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.as_bytes().split_at_checked(7))
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case(b"bearer "));
-    if given.is_some_and(|(_, given)| same(given, key.as_bytes())) {
-        return next.run(request).await;
-    }
-    (
-        StatusCode::UNAUTHORIZED,
-        [(header::WWW_AUTHENTICATE, "Bearer")],
-    )
-        .into_response()
+    let given = request.headers().get(header::AUTHORIZATION);
+    let trusted = given.is_some_and(|given| carries(given, key));
+    // A wrong key is refused even so, or its owner would never hear of it.
+    let welcome = trusted || (given.is_none() && matches!(options.access, Access::Open(_)));
+    let caller = Caller::new(address.unwrap_or(Ipv4Addr::UNSPECIFIED.into()), trusted);
+    request.extensions_mut().insert(caller);
+
+    let began = Instant::now();
+    let method = request.method().clone();
+    let path = request.uri().path().to_string();
+    let agent = request.headers().get(header::USER_AGENT).cloned();
+    let response = if welcome {
+        next.run(request).await
+    } else {
+        let challenge = [(header::WWW_AUTHENTICATE, "Bearer")];
+        (StatusCode::UNAUTHORIZED, challenge).into_response()
+    };
+    tracing::info!(
+        address = %caller.address,
+        keyed = trusted,
+        %method,
+        ?path,
+        status = response.status().as_u16(),
+        ms = began.elapsed().as_millis() as u64,
+        // Debug escapes what a caller wrote.
+        agent = ?agent.unwrap_or_else(|| HeaderValue::from_static("")),
+        "asked"
+    );
+    response
+}
+
+fn carries(given: &HeaderValue, key: &str) -> bool {
+    let given = given.as_bytes().split_at_checked(7);
+    given.is_some_and(|(scheme, given)| {
+        scheme.eq_ignore_ascii_case(b"bearer ") && same(given, key.as_bytes())
+    })
 }
 
 /// Takes as long whichever byte differs, so that its time gives no key away.
@@ -123,18 +162,14 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |all, (a, b)| all | (a ^ b)) == 0
 }
 
-/// Works out who is asking, for the limit on new lookups.
-async fn identify(behind_proxy: bool, mut request: Request, next: Next) -> Response {
+fn address(behind_proxy: bool, request: &Request) -> Option<IpAddr> {
     let forwarded = behind_proxy
         .then(|| forwarded_for(request.headers()))
         .flatten();
-    let address = forwarded.or_else(|| {
+    forwarded.or_else(|| {
         let peer = request.extensions().get::<ConnectInfo<SocketAddr>>();
         peer.map(|ConnectInfo(peer)| peer.ip())
-    });
-    let caller = address.map_or_else(Caller::local, Caller::new);
-    request.extensions_mut().insert(caller);
-    next.run(request).await
+    })
 }
 
 /// The last address is the one the proxy saw; those before it are only what

@@ -1,0 +1,1 @@
+- **The public address can be opened to strangers.** With `PUBLIC_OPEN`, or `open: true` in the Pulumi package, requests without the key are answered there too, for artists and albums but not for `changes`, which says what others asked about. Every request to the public address is now logged with its caller's address, and so is how many new things a stranger had looked up.

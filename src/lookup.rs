@@ -91,22 +91,30 @@ pub struct Known {
 
 /// Who is asking, as far as fairness needs to know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Caller(IpAddr);
+pub struct Caller {
+    pub address: IpAddr,
+    /// Whether it may be told what others asked about.
+    pub trusted: bool,
+}
 
 impl Caller {
-    pub fn new(address: IpAddr) -> Self {
-        Self(match address.to_canonical() {
+    pub fn new(address: IpAddr, trusted: bool) -> Self {
+        let address = match address.to_canonical() {
             // One household is often given a whole /56.
             IpAddr::V6(v6) => {
                 let [a, b, c, d, ..] = v6.segments();
                 IpAddr::V6(Ipv6Addr::new(a, b, c, d & 0xff00, 0, 0, 0, 0))
             }
             v4 => v4,
-        })
+        };
+        Self { address, trusted }
     }
 
     pub fn local() -> Self {
-        Self(IpAddr::V6(Ipv6Addr::LOCALHOST))
+        Self {
+            address: IpAddr::V6(Ipv6Addr::LOCALHOST),
+            trusted: true,
+        }
     }
 }
 
@@ -363,6 +371,7 @@ impl Service {
         let earned = at.duration_since(allowance.at).as_secs_f64() * ALLOWANCE / HOUR;
         allowance.left = (allowance.left + earned).min(ALLOWANCE);
         allowance.at = at;
+        let mut new = 0;
         work.retain(|w| {
             if !is_new(w) {
                 return true;
@@ -370,9 +379,14 @@ impl Service {
             let allowed = allowance.left >= 1.0;
             if allowed {
                 allowance.left -= 1.0;
+                new += 1;
             }
             allowed
         });
+        if !caller.trusted && new > 0 {
+            let (address, left) = (caller.address, allowance.left as u32);
+            tracing::info!(%address, new, left, "a stranger had new things looked up");
+        }
     }
 
     /// Sources that have yet to answer about an entity, whose answer is to be
