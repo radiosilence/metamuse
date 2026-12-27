@@ -6,7 +6,7 @@
 # rustls-platform-verifier needs a system trust store on Linux and does not
 # fall back to compiled-in roots; without this, no source can be reached.
 # Pinned by digest, so the roots it trusts change only in a reviewed commit. A
-# stage of its own because Dependabot's docker updates read FROM lines only,
+# stage of its own because Dependabot could read only FROM lines,
 # not COPY --from.
 FROM gcr.io/distroless/static:latest@sha256:4c2cd1dee442c9a99924a378c7c126fac8fef14771579ef567c3f2bdd7a5122a AS certs
 
