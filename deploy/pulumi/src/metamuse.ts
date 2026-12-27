@@ -15,7 +15,7 @@ type Labels = Record<string, string>;
 const NAME = "metamuse";
 const SERVICE = `${NAME}-service`;
 const PORT = 8080;
-/** Where every request needs the key; all that Traefik may reach. */
+/** Where the key is asked for, or strangers are told less; all that Traefik may reach. */
 const PUBLIC_PORT = 8081;
 /** Its Service is `metamuse-public-service`. */
 const PUBLIC = `${NAME}-public`;
@@ -44,8 +44,11 @@ export function createMetamuse(
      * Publishes it at a hostname through Traefik, on a port of its own where
      * every request must carry `key` as a bearer token. `callers` need none.
      * The key is at least 16 printable characters.
+     *
+     * `open` answers strangers there as well, for anything but `changes`, which
+     * says what others asked about and still needs the key.
      */
-    published?: { hostname: string; key: pulumi.Input<string> };
+    published?: { hostname: string; key: pulumi.Input<string>; open?: boolean };
     /** A Discogs personal access token, without which Discogs is not asked. */
     discogsToken?: pulumi.Input<string>;
     /** Artists and albums kept before those longest unasked for make way. */
@@ -152,6 +155,7 @@ export function createMetamuse(
                           name: "PUBLIC_KEY",
                           valueFrom: { secretKeyRef: { name: secret.metadata.name, key: "key" } },
                         },
+                        ...(opts.published?.open ? [{ name: "PUBLIC_OPEN", value: "true" }] : []),
                       ]
                     : []),
                   ...(discogs

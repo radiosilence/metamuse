@@ -19,8 +19,9 @@ cargo run --release -- schema     # print the GraphQL schema
 |---|---|---|
 | `BIND_ADDR` | `127.0.0.1:8080` | Address `serve` listens on |
 | `BEHIND_PROXY` | `false` | Take each caller's address from the last `X-Forwarded-For`. Set it only behind a proxy that writes one |
-| `PUBLIC_BIND_ADDR` | | A second address, for a proxy to publish. Every request to it needs the key, and the last `X-Forwarded-For` is believed |
+| `PUBLIC_BIND_ADDR` | | A second address, for a proxy to publish. Every request to it needs the key and is logged, and the last `X-Forwarded-For` is believed |
 | `PUBLIC_KEY` | | What those requests carry as `Authorization: Bearer`. At least 16 characters |
+| `PUBLIC_OPEN` | `false` | Answer requests without the key there too, for [anything but `changes`](#security) |
 | `DATABASE_PATH` | `metamuse.db` | SQLite file holding the cache and the queue. One process at a time |
 | `MAX_ENTITIES` | `100000` | Artists and albums kept before those longest unasked for make way |
 | `IDLE_PERCENT` | `25` | Percent of each source's pace that `serve` spends on [improving what it holds while nobody asks](#while-nobody-asks). At most 50, and 0 switches it off |
@@ -42,7 +43,7 @@ const metamuse = createMetamuse(provider, namespace, {
 // metamuse.url is where those callers reach it.
 ```
 
-Only the pods named in `callers` can connect. `published: { hostname, key }` publishes it through Traefik as well, to whoever has the key. `discogsToken` adds Discogs to the sources.
+Only the pods named in `callers` can connect. `published: { hostname, key }` publishes it through Traefik as well, to whoever has the key, and with `open: true` to [strangers](#security) too. `discogsToken` adds Discogs to the sources.
 
 ## Asking
 
@@ -123,7 +124,7 @@ What changes several times is listed once, at its latest. Two things are listed:
 - **After an upgrade** nothing is listed at once. An improved source is asked again as things are looked up and while nobody asks, and only what it answers differently is listed. A lookup in the meantime is `PARTIAL`, and is listed when it is finished.
 - **Whatever was dropped** to make room is not listed.
 - **A position** stays good across restarts and upgrades. One that the database does not know, as after it was restored from a backup, is refused with the error code `POSITION_UNKNOWN`: begin again from step 1.
-- **Every caller sees what the others asked about,** the names and titles they sent included.
+- **Every caller sees what the others asked about,** the names and titles they sent included. Where metamuse is [open to strangers](#security), the list is therefore only for callers with the key. Anybody else is told `Unknown field "changes"`, as by a version without it.
 
 The comparison is of what each source says, so an answer is now and then listed that reads the same: where the text that changed is one that a Wikipedia article stands in front of, or where two sources give the same thing. The reverse happens only with a release that puts answers together differently, or a source that is no longer asked, as when `DISCOGS_TOKEN` is taken away. Neither lists anything.
 
@@ -188,7 +189,13 @@ Adding a source is a file implementing `Source`, a line in `registry()` in `src/
 
 ## Security
 
-Anybody who can reach `BIND_ADDR` can use it, and `PUBLIC_BIND_ADDR` needs the key. Those who can are taken to trust each other: `changes` lists to every one of them what the others asked about, in their words. Either way everything a caller drives is bounded: 100 refs, depth and complexity for each query, 5,000 new or refreshed lookups an hour for each caller, 128 requests in flight, and the number of artists and albums kept. The hosts it asks are those listed in `src/net.rs`, archive.org where the Cover Art Archive redirects to it, and artists' own names under bandcamp.com, which come from MusicBrainz's links; nothing a caller sends chooses one.
+Anybody who can reach `BIND_ADDR` can use it, and `PUBLIC_BIND_ADDR` needs the key. Those who can are taken to trust each other: `changes` lists to every one of them what the others asked about, in their words.
+
+`PUBLIC_OPEN` lets strangers use `PUBLIC_BIND_ADDR` without the key, for artists and albums but not for `changes`. A wrong key is still refused. Strangers get what every source gave, Deezer's pictures and the lines from publications' pages included, though those are gathered on the footing that one person reads them.
+
+Each request to `PUBLIC_BIND_ADDR` is logged with the caller's address, whether it had the key, its method, path and `User-Agent`, and the status and time of the answer. What was asked for is not. A second line says how many new things a stranger had looked up, and how many are left of their hour's allowance. An IPv6 address is cut to its /56, as it is for that allowance.
+
+Either way everything a caller drives is bounded: 100 refs, depth and complexity for each query, 5,000 new or refreshed lookups an hour for each caller, 128 requests in flight, and the number of artists and albums kept. The hosts it asks are those listed in `src/net.rs`, archive.org where the Cover Art Archive redirects to it, and artists' own names under bandcamp.com, which come from MusicBrainz's links; nothing a caller sends chooses one.
 
 ## Licence
 

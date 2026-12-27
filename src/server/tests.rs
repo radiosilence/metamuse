@@ -6,14 +6,14 @@ use super::*;
 use crate::lookup::tests::{OK_COMPUTER, RADIOHEAD, Test};
 
 fn app(test: &Test) -> Router {
-    keyed(test, None)
+    admitting(test, Access::Anybody)
 }
 
-fn keyed(test: &Test, key: Option<&str>) -> Router {
+fn admitting(test: &Test, access: Access) -> Router {
     let options = Options {
         behind_proxy: false,
         any_host: true,
-        key: key.map(Arc::from),
+        access,
     };
     router(api::schema(test.service.clone()), options)
 }
@@ -71,7 +71,7 @@ async fn a_key_is_asked_for_everywhere_but_the_health_check() {
             let value = HeaderValue::from_str(value).unwrap();
             request.headers_mut().insert(header::AUTHORIZATION, value);
         }
-        let app = keyed(&test, Some("secret"));
+        let app = admitting(&test, Access::Key("secret".into()));
         async move { app.oneshot(request).await.unwrap().status() }
     };
     for path in ["/graphql", "/mcp", "/mcp/more"] {
@@ -85,8 +85,43 @@ async fn a_key_is_asked_for_everywhere_but_the_health_check() {
         StatusCode::OK
     );
     let health = Request::get("/healthz").body(Body::empty()).unwrap();
-    let health = keyed(&test, Some("secret")).oneshot(health).await.unwrap();
+    let app = admitting(&test, Access::Key("secret".into()));
+    let health = app.oneshot(health).await.unwrap();
     assert_eq!(health.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn strangers_are_told_everything_but_what_others_asked_about() {
+    let test = Test::stocked().await;
+    let ask = |path: &str, asked: &Value, authorization: Option<&'static str>| {
+        let mut request = posted(path, asked);
+        if let Some(value) = authorization {
+            let value = HeaderValue::from_static(value);
+            request.headers_mut().insert(header::AUTHORIZATION, value);
+        }
+        let app = admitting(&test, Access::Open("secret".into()));
+        async move { app.oneshot(request).await.unwrap() }
+    };
+    let query = format!("{{artists(refs:[{{mbid:\"{RADIOHEAD}\"}}],waitMs:10000){{status}}}}");
+    let answer = body(ask("/graphql", &json!({ "query": query }), None).await).await;
+    assert_eq!(answer["data"]["artists"][0]["status"], "READY");
+
+    let changes = json!({"query": "{changes{position}}"});
+    let tool = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "metamuse", "arguments": changes}});
+    let fields = json!({"query": "{__schema{queryType{fields{name}}}}"});
+    for (key, told) in [(None, false), (Some("Bearer secret"), true)] {
+        let answer = body(ask("/graphql", &changes, key).await).await;
+        assert_eq!(answer["data"]["changes"]["position"].is_string(), told);
+        let why = answer["errors"][0]["message"].as_str().unwrap_or_default();
+        assert_eq!(why.contains("Unknown field"), !told, "{answer}");
+        let answer = body(ask("/mcp", &tool, key).await).await;
+        assert_eq!(answer["result"]["isError"], !told, "{answer}");
+        let answer = body(ask("/graphql", &fields, key).await).await;
+        assert_eq!(answer.to_string().contains("changes"), told, "{answer}");
+    }
+    let wrong = ask("/graphql", &changes, Some("Bearer secreT")).await;
+    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

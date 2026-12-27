@@ -37,3 +37,21 @@ it("gives a start ten minutes, and passes on how much idle work to do", async ()
   expect((periodSeconds ?? 0) * (failureThreshold ?? 0)).toBe(600);
   expect(container?.env).toContainEqual({ name: "IDLE_PERCENT", value: "0" });
 });
+
+it("lets strangers in only when told to", async () => {
+  await pulumi.runtime.setMocks({
+    newResource: ({ name, inputs }) => ({ id: name, state: inputs }),
+    call: ({ inputs }) => inputs,
+  });
+  const provider = new k8s.Provider("test", {});
+  const opened = async (open?: boolean) => {
+    const published = { hostname: "muse.test", key: "0123456789abcdef", open };
+    const { deployment } = createMetamuse(provider, "music", { node: "here", callers: [koan], published });
+    const spec = await new Promise<k8s.types.output.apps.v1.DeploymentSpec>((resolve) => {
+      deployment.spec.apply(resolve);
+    });
+    return spec.template.spec.containers[0]?.env.some(({ name }) => name === "PUBLIC_OPEN");
+  };
+  expect(await opened()).toBe(false);
+  expect(await opened(true)).toBe(true);
+});

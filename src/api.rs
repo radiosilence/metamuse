@@ -371,14 +371,23 @@ impl Query {
     /// database. One it does not know, as after it was restored from a backup, is
     /// refused with the code `POSITION_UNKNOWN`: begin again. `first` is at most
     /// 1000. Some things it may never mention: the README says under Keeping a
-    /// copy what else to ask about, and how often.
-    #[graphql(complexity = "usize::try_from(first).unwrap_or(0) / 10 + child_complexity")]
+    /// copy what else to ask about, and how often. Only for callers with the key,
+    /// where strangers are answered too.
+    #[graphql(
+        complexity = "usize::try_from(first).unwrap_or(0) / 10 + child_complexity",
+        visible = "trusted"
+    )]
     async fn changes(
         &self,
         ctx: &Context<'_>,
         after: Option<String>,
         #[graphql(default = 100)] first: i32,
     ) -> Result<Changes> {
+        // `visible` only keeps it out of introspection. This is how a server
+        // without it words it, which clients that can do without look for.
+        if !trusted(ctx) {
+            return Err(r#"Unknown field "changes" on type "Query" without the key"#.into());
+        }
         // Asked for again, it has to reach us.
         ctx.data::<Freshness>()?.note(None);
         let unknown = || {
@@ -398,6 +407,11 @@ impl Query {
             more: page.more,
         })
     }
+}
+
+/// Whether the caller may be told what others asked about.
+fn trusted(ctx: &Context<'_>) -> bool {
+    ctx.data::<Caller>().is_ok_and(|caller| caller.trusted)
 }
 
 fn failed(what: &'static str, e: &anyhow::Error) -> Error {
