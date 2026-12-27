@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.11.1
+
+### Changed
+
+- **Publications' pages are read as their owner's browser would read them.** Review previews are fetched with a browser's User-Agent and no longer consult `robots.txt`, which is for crawlers and indexes: metamuse reads a page for one person and neither indexes nor republishes it. Answers from earlier revisions are fetched again. AllMusic, PopMatters and Uncut still refuse, and are only linked to.
+
+### Internal
+
+- **Git hooks shared from repo-tools.** `hk.pkl` replaces `lefthook.yml` and amends the hooks every Rust repository uses, so a fix to them reaches this one without a pull request. Commits now set unstaged changes aside while formatting, and check staged workflows and scripts with actionlint and shellcheck. Run `mise run setup:hooks` to install them.
+
 ## 0.11.0
 
 ### Added
